@@ -2013,6 +2013,23 @@ html.reveal-init .reveal.is-visible {
   text-transform: uppercase;
   color: var(--text-faint);
 }
+.squad-profile-club-history {
+  margin-top: var(--sp-2);
+}
+.squad-profile-club-history__list {
+  margin: 6px 0 0;
+  padding-left: 1.1rem;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted, var(--text));
+}
+.squad-profile-club-history__current {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent, #3b82f6);
+}
 .squad-pos-fotmob {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

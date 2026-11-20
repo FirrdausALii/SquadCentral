@@ -1,4 +1,4 @@
-# Accidental downloads / installers (never part of the site)
+﻿# Accidental downloads / installers (never part of the site)
 *.exe
 *.msi
 *.zip
@@ -6,3 +6,11 @@
 # Local server helpers (optional on GitHub)
 serve.bat
 serve.ps1
+
+# Dependencies / local dumps
+node_modules/
+backups/
+*.bak
+*.tgz
+capture-local-snapshot.html
+tm-sample.html

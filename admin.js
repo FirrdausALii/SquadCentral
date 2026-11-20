@@ -17,6 +17,7 @@ const TABS = [
   { id: "standings", label: "Standings" },
   { id: "scorers", label: "Top scorers" },
   { id: "transfers", label: "Transfers" },
+  { id: "historyaudit", label: "Data audit" },
   { id: "settings", label: "Settings" },
 ];
 
@@ -34,6 +35,14 @@ let playerFormDraft = null;
 let playerLineupSession = null;
 let playerTransferPickId = "";
 let playerSearchQuery = "";
+/** Phase 9B: Overview (league-wide) or Squad (club-scoped). */
+let playersViewMode = "overview";
+/** Phase 9B filters: all|GK|DF|MF|FW */
+let playersPosFilter = "all";
+/** Phase 9B: show only players missing Instagram (and not marked none). */
+let playersIgGapOnly = false;
+/** Phase 9B Overview club filter (empty = all clubs in league). */
+let playersOverviewClubFilter = "";
 /** @type {{ tmPlayers: object[], diff: object, clubId: number, ignoredAdd?: Set<string>, ignoredRemove?: Set<string>, ignoredUpdate?: Set<string> } | null} */
 let tmSyncState = null;
 let squadDepthTeamFilter = "";
@@ -84,10 +93,63 @@ let mwEditorDraftStaged = false;
 let mwFormationTagTimer = null;
 /** Preserves squad depth editor across formation change re-renders. */
 let squadDepthDraft = null;
+/** Pending Build-from-Position-History proposal (not saved until Apply + Save depth chart). */
+let squadDepthPosPreview = null;
+/** Historical Data Audit tab UI state (never auto-repairs). */
+let histAuditFilter = "all";
+let histAuditSearch = "";
+let histAuditSelected = new Set();
+let histAuditBackupAck = false;
+let histAuditLastBackup = null;
+let histAuditLastApplyLog = null;
+let histAuditCache = null;
+/** Phase 8.2 read-only dataset reconciliation preview (never applies). */
+let recon82Cache = null;
+let recon82Loading = false;
+let recon82Error = null;
+let recon82Filter = "summary";
+let recon82Search = "";
+/** Phase 8.3A match catalog recovery (matches only; explicit apply). */
+let matchRec83Cache = null;
+let matchRec83Loading = false;
+let matchRec83Error = null;
+let matchRec83Filter = "all";
+let matchRec83Search = "";
+let matchRec83Selected = new Set();
+let matchRec83Backup = null;
+let matchRec83BackupAck = false;
+let matchRec83LastLog = null;
+let matchRec83Applying = false;
+/** Phase 8.3B read-only provenance audit. */
+let prov83bCache = null;
+let prov83bLoading = false;
+let prov83bError = null;
+let prov83bFilter = "summary";
+let prov83bSearch = "";
+/** Phase 8.3C source conflict resolution (lineup→manual; explicit apply). */
+let src83cCache = null;
+let src83cLoading = false;
+let src83cError = null;
+let src83cSearch = "";
+let src83cSelected = new Set();
+let src83cBackup = null;
+let src83cBackupAck = false;
+let src83cLastLog = null;
+let src83cApplying = false;
+let src83cFilter = "eligible";
+/** Cached read-only publish/sync status for Overview (never auto-publishes). */
+let overviewSyncStatus = null;
+let overviewSyncStatusLoading = false;
+let overviewImportPreview = null;
 const LINEUP_SLOTS = 11;
 let mwFormationVerifyFilter = "all";
 let mwClubFilter = "";
 let mwEntryReviewFilter = "all";
+/** Phase 9A: fixture list search + status filter (all|ns|live|ft|postp|attention). */
+let mwFixtureSearch = "";
+let mwStatusFilter = "all";
+/** Phase 9A: editor opens only when editing, creating, or reviewing a fetch item. */
+let mwCreatingFixture = false;
 /** Matchweek fixtures card: match cards, saved club XIs, or week workspace. */
 let mwFixturesView = "matches";
 const MW_LINEUP_PAGE_SIZE = 5;
@@ -115,6 +177,7 @@ const FORMATION_PRESETS = [
   "3-4-2-1",
   "3-5-2",
   "3-4-1-2",
+  "3-3-2-2",
   "3-4-3 Diamond",
   "5-3-2",
   "5-4-1",
@@ -275,6 +338,79 @@ function matchPassesEntryFilter(match) {
   return normalizeEntryReview(match?.entryReview).status === mwEntryReviewFilter;
 }
 
+function p9a() {
+  return typeof Phase9AMatchweek !== "undefined" ? Phase9AMatchweek : null;
+}
+
+function mwFixtureStatusBucket(match) {
+  return p9a()?.fixtureStatusBucket?.(match) || String(match?.status ?? "NS").trim().toUpperCase() || "NS";
+}
+
+function mwFixtureNeedsAttention(match) {
+  return Boolean(p9a()?.fixtureNeedsAttention?.(match));
+}
+
+function mwFixtureAttentionReasons(match) {
+  return p9a()?.fixtureAttentionReasons?.(match) || [];
+}
+
+function mwTeamNameLookup() {
+  const map = {};
+  for (const t of state().teams ?? []) map[t.id] = t.name;
+  return map;
+}
+
+function matchPassesMwListFilters(match, teamNames) {
+  if (!matchPassesClubFilter(match)) return false;
+  if (!matchPassesEntryFilter(match)) return false;
+  const names = teamNames || mwTeamNameLookup();
+  if (p9a()?.matchPassesTeamSearch) {
+    if (!p9a().matchPassesTeamSearch(match, mwFixtureSearch, names)) return false;
+  } else if (String(mwFixtureSearch || "").trim()) {
+    const q = String(mwFixtureSearch).trim().toLowerCase();
+    const home = String(names[match.homeTeamId] || "").toLowerCase();
+    const away = String(names[match.awayTeamId] || "").toLowerCase();
+    if (!home.includes(q) && !away.includes(q)) return false;
+  }
+  if (p9a()?.matchPassesStatusFilter) {
+    if (!p9a().matchPassesStatusFilter(match, mwStatusFilter)) return false;
+  }
+  return true;
+}
+
+function isMwEditorOpen() {
+  return Boolean(matchEditId || mwReviewQueueId || mwCreatingFixture);
+}
+
+function closeMwEditor() {
+  leaveMwReviewEditor({ persist: true });
+  matchEditId = "";
+  mwCreatingFixture = false;
+  stageMwEditorDraft(null);
+}
+
+function attentionReasonLabel(code) {
+  if (code === "missing_score") return "Missing score";
+  if (code === "score_event_mismatch") return "Score ≠ events";
+  if (code === "incomplete_scorers") return "Incomplete scorers";
+  return code;
+}
+
+function fixtureStatusBadgeHtml(match) {
+  const bucket = mwFixtureStatusBucket(match);
+  const raw = String(match?.status ?? "NS").trim().toUpperCase() || "NS";
+  const label = bucket === "POSTP" ? "POSTP" : bucket === "FT" ? raw || "FT" : bucket;
+  return `<span class="mw-status-badge mw-status-badge--${esc(bucket.toLowerCase())}">${esc(label)}</span>`;
+}
+
+function fixtureAttentionBadgeHtml(match) {
+  if (!mwFixtureNeedsAttention(match)) return "";
+  const reasons = mwFixtureAttentionReasons(match)
+    .map(attentionReasonLabel)
+    .join(" · ");
+  return `<span class="mw-attention-badge" title="${esc(reasons || "Needs attention")}">Needs attention</span>`;
+}
+
 function matchweekClubFilterHtml(teams) {
   const opts = `<option value="">All clubs</option>${teamOptionTags(teams || [], mwClubFilter)}`;
   const note = mwClubFilter
@@ -290,6 +426,32 @@ function matchweekClubFilterHtml(teams) {
       <select id="mwClubFilter" class="mw-select" aria-label="Filter fixtures by club">${opts}</select>
     </div>
     <p class="mw-field-note admin-muted">${note}</p>
+  </div>`;
+}
+
+function matchweekStatusFilterHtml() {
+  const opts = [
+    ["all", "All status"],
+    ["ns", "Upcoming"],
+    ["live", "Live"],
+    ["ft", "Completed"],
+    ["postp", "Postponed"],
+    ["attention", "Needs attention"],
+  ];
+  return `<div class="fv-filter mw-status-filter" role="group" aria-label="Filter fixtures by match status">
+      ${opts
+        .map(
+          ([id, label]) =>
+            `<button type="button" class="fv-filter__btn${mwStatusFilter === id ? " is-active" : ""}" data-mw-status-filter="${id}">${esc(label)}</button>`,
+        )
+        .join("")}
+    </div>`;
+}
+
+function matchweekSearchFieldHtml() {
+  return `<div class="mw-field mb-0 mw-fixture-search">
+    <label for="mwFixtureSearch">Search teams</label>
+    <input id="mwFixtureSearch" class="mw-input" type="search" value="${esc(mwFixtureSearch)}" placeholder="Club name…" autocomplete="off" />
   </div>`;
 }
 
@@ -481,8 +643,8 @@ function formationVerificationSideHtml(side, teamName, verify, tactical, startin
     .map((row, i) => fvSourceRowHtml(side, i + 2, row, { extra: true }))
     .join("");
   const xiWarn =
-    named < LINEUP_SLOTS
-      ? `<p class="fv-xi-warn">Starting XI is incomplete — ${named} of 11 named.</p>`
+    named > 0 && named < LINEUP_SLOTS
+      ? `<p class="fv-xi-warn">Optional XI — ${named} of 11 named.</p>`
       : "";
   const dupWarn = dups.length
     ? `<p class="fv-xi-warn">Same player appears more than once in this XI.</p>`
@@ -770,6 +932,21 @@ function fixturePlayerShortName(name) {
   return clean;
 }
 
+function fixtureGoalNameOnRoster(name, homeTeamId, awayTeamId) {
+  const raw = String(name ?? "").trim();
+  if (!raw) return true;
+  return Boolean(
+    rosterPlayerByLooseName(homeTeamId, raw) || rosterPlayerByLooseName(awayTeamId, raw),
+  );
+}
+
+function fixtureGoalNameSpan(kind, fullName, shortName, homeTeamId, awayTeamId) {
+  const manual = !fixtureGoalNameOnRoster(fullName, homeTeamId, awayTeamId);
+  const cls = `mw-ga-${kind}${manual ? " mw-ga-name--manual" : ""}`;
+  const title = manual ? ' title="Manual name — not on either club roster"' : "";
+  return `<span class="${cls}"${title}>${esc(shortName)}</span>`;
+}
+
 function goalEventTypeShort(type) {
   const t = String(type ?? "").trim().toLowerCase();
   if (!t) return "";
@@ -788,19 +965,20 @@ function sortGoalEventsForCard(events) {
   });
 }
 
-function fixtureGoalAssistSideHtml(events, side) {
+function fixtureGoalAssistSideHtml(events, side, homeTeamId, awayTeamId) {
   const rows = sortGoalEventsForCard(events)
     .filter((ev) => (ev?.side === "away" ? "away" : "home") === side && String(ev?.scorer ?? "").trim())
     .map((ev) => {
       const min = ev.minute != null && ev.minute !== "" ? `${ev.minute}'` : "";
       const scorer = fixturePlayerShortName(ev.scorer);
-      const assist = fixturePlayerShortName(ev.assist || "");
+      const assistRaw = String(ev.assist || "").trim();
+      const assist = assistRaw ? fixturePlayerShortName(assistRaw) : "";
       const type = goalEventTypeShort(ev.type);
       return `<li class="mw-ga-row">
         <span class="mw-ga-min">${esc(min)}</span>
-        <span class="mw-ga-scorer">${esc(scorer)}</span>
+        ${fixtureGoalNameSpan("scorer", ev.scorer, scorer, homeTeamId, awayTeamId)}
         ${type ? `<span class="mw-ga-type">${esc(type)}</span>` : ""}
-        ${assist ? `<span class="mw-ga-assist">${esc(assist)}</span>` : ""}
+        ${assist ? fixtureGoalNameSpan("assist", assistRaw, assist, homeTeamId, awayTeamId) : ""}
       </li>`;
     });
   if (!rows.length) return `<div class="mw-ga-side mw-ga-side--empty" aria-hidden="true"></div>`;
@@ -811,9 +989,20 @@ function fixtureGoalAssistHtml(match) {
   const events = (match?.goalEvents ?? []).filter((ev) => String(ev?.scorer ?? "").trim());
   if (!events.length) return "";
   return `<div class="mw-ga" aria-label="Saved goals and assists">
-    ${fixtureGoalAssistSideHtml(events, "home")}
-    ${fixtureGoalAssistSideHtml(events, "away")}
+    ${fixtureGoalAssistSideHtml(events, "home", match.homeTeamId, match.awayTeamId)}
+    ${fixtureGoalAssistSideHtml(events, "away", match.homeTeamId, match.awayTeamId)}
   </div>`;
+}
+
+function fixtureFormationMetaHtml(match) {
+  const home = String(match?.formation?.[0] ?? "").trim();
+  const away = String(match?.formation?.[1] ?? "").trim();
+  const clean = (f) => f && f !== "—" && f !== "-" ? f : "";
+  const h = clean(home);
+  const a = clean(away);
+  if (!h && !a) return "";
+  const label = h && a ? `${h} · ${a}` : h || a;
+  return `<span class="mw-pill mw-pill--form" title="Home · Away formation">${esc(label)}</span>`;
 }
 
 function toast(msg, opts = {}) {
@@ -995,19 +1184,39 @@ function applyPlayerRosterSearch() {
   let visible = 0;
   for (const card of list.querySelectorAll(".player-roster-card")) {
     const hay = card.getAttribute("data-search") ?? "";
-    const show = !q || hay.includes(q);
+    const pos = (card.getAttribute("data-pos") || "").toUpperCase();
+    const igGap = card.getAttribute("data-ig-gap") === "1";
+    const posOk = playersPosFilter === "all" || pos === playersPosFilter;
+    const igOk = !playersIgGapOnly || igGap;
+    const searchOk = !q || hay.includes(q);
+    const show = posOk && igOk && searchOk;
     card.classList.toggle("admin-hidden", !show);
     if (show) visible += 1;
   }
 
   const total = list.querySelectorAll(".player-roster-card").length;
   const empty = $("#playersRosterEmpty");
-  if (empty) empty.classList.toggle("admin-hidden", visible > 0 || !q);
+  if (empty) {
+    const hasFilters = Boolean(
+      q ||
+        playersPosFilter !== "all" ||
+        playersIgGapOnly ||
+        (playersViewMode === "overview" && playersOverviewClubFilter),
+    );
+    empty.classList.toggle("admin-hidden", visible > 0 || !hasFilters);
+    if (!visible && hasFilters) empty.textContent = "No players match these filters.";
+  }
 
   const meta = $("#playersSearchMeta");
   if (meta) {
-    meta.textContent = q ? `${visible} of ${total} players` : "";
-    meta.classList.toggle("admin-hidden", !q);
+    const showMeta = Boolean(
+      q ||
+        playersPosFilter !== "all" ||
+        playersIgGapOnly ||
+        (playersViewMode === "overview" && playersOverviewClubFilter),
+    );
+    meta.textContent = showMeta ? `${visible} of ${total} players` : "";
+    meta.classList.toggle("admin-hidden", !showMeta);
   }
 
   const clearBtn = $("#btnClearPlayerSearch");
@@ -1015,12 +1224,66 @@ function applyPlayerRosterSearch() {
 }
 
 function squadPositionBreakdown(players) {
+  if (typeof Phase9BPlayers !== "undefined" && Phase9BPlayers.squadPositionBreakdown) {
+    return Phase9BPlayers.squadPositionBreakdown(players);
+  }
   const counts = { GK: 0, DF: 0, MF: 0, FW: 0 };
   for (const p of players) {
     const pos = String(p.pos ?? "").trim().toUpperCase();
     if (Object.prototype.hasOwnProperty.call(counts, pos)) counts[pos]++;
   }
   return counts;
+}
+
+function p9b() {
+  return typeof Phase9BPlayers !== "undefined" ? Phase9BPlayers : null;
+}
+
+function leaguePlayersForAdmin(leagueId) {
+  const teams = teamsForLeague(leagueId);
+  const teamIds = new Set(teams.map((t) => t.id));
+  return (state().players ?? []).filter((p) => teamIds.has(p.teamId));
+}
+
+function playersPosFilterChipsHtml(breakdown, { interactive = true } = {}) {
+  const pos = breakdown || { GK: 0, DF: 0, MF: 0, FW: 0 };
+  const chips = ["GK", "DF", "MF", "FW"]
+    .map((k) => {
+      const active = playersPosFilter === k ? " is-active" : "";
+      if (!interactive) {
+        return `<span class="players-pos-chip players-pos-chip--${k.toLowerCase()}"><span class="players-pos-chip__key">${k}</span><span class="players-pos-chip__val">${pos[k] ?? 0}</span></span>`;
+      }
+      return `<button type="button" class="players-pos-chip players-pos-chip--${k.toLowerCase()}${active}" data-players-pos-filter="${k}" aria-pressed="${playersPosFilter === k ? "true" : "false"}"><span class="players-pos-chip__key">${k}</span><span class="players-pos-chip__val">${pos[k] ?? 0}</span></button>`;
+    })
+    .join("");
+  const allBtn = interactive
+    ? `<button type="button" class="players-pos-chip players-pos-chip--all${playersPosFilter === "all" ? " is-active" : ""}" data-players-pos-filter="all" aria-pressed="${playersPosFilter === "all" ? "true" : "false"}"><span class="players-pos-chip__key">All</span></button>`
+    : "";
+  return `${allBtn}${chips}`;
+}
+
+function playersViewToggleHtml() {
+  const views = [
+    ["overview", "Overview"],
+    ["squad", "Squad"],
+  ];
+  return `<div class="fv-filter players-view-toggle" role="tablist" aria-label="Players overview or squad">
+    ${views
+      .map(
+        ([id, label]) =>
+          `<button type="button" class="fv-filter__btn${playersViewMode === id ? " is-active" : ""}" data-players-view="${id}" role="tab" aria-selected="${playersViewMode === id ? "true" : "false"}">${label}</button>`,
+      )
+      .join("")}
+  </div>`;
+}
+
+function playersOverviewStatChipsHtml(stats) {
+  const s = stats || { total: 0, clubs: 0, pos: { GK: 0, DF: 0, MF: 0, FW: 0 }, igMissing: 0 };
+  return `<div class="players-stat-row" aria-label="League players summary">
+    <span class="players-stat-chip players-stat-chip--total"><span class="players-stat-chip__label">Players</span><span class="players-stat-chip__val">${s.total}</span></span>
+    <span class="players-stat-chip players-stat-chip--clubs"><span class="players-stat-chip__label">Clubs</span><span class="players-stat-chip__val">${s.clubs}</span></span>
+    <span class="players-stat-chip players-stat-chip--ig${s.igMissing ? " is-hot" : ""}"><span class="players-stat-chip__label">No IG</span><span class="players-stat-chip__val">${s.igMissing}</span></span>
+  </div>`;
 }
 
 function adminTeamCrestHtml(team) {
@@ -1040,11 +1303,16 @@ function adminTeamCrestHtml(team) {
   return `<span class="players-team-crest players-team-crest--fallback" aria-hidden="true">${esc(initials)}</span>`;
 }
 
-function playerRosterCardHtml(p, isWorldCup) {
+function playerRosterCardHtml(p, isWorldCup, opts = {}) {
+  const overview = opts.mode === "overview";
+  const team = opts.team || state().teams.find((t) => t.id === p.teamId);
+  const clubName = team?.name || "";
   const clubMeta =
-    isWorldCup && p.club
-      ? `<span class="player-roster-club">${esc(p.club)}</span>`
-      : "";
+    overview && clubName
+      ? `<span class="player-roster-club" title="Current club">${esc(clubName)}</span>`
+      : isWorldCup && p.club
+        ? `<span class="player-roster-club">${esc(p.club)}</span>`
+        : "";
   const posKey = String(p.pos ?? "").trim().toUpperCase();
   const posClass =
     posKey === "GK"
@@ -1056,37 +1324,57 @@ function playerRosterCardHtml(p, isWorldCup) {
           : posKey === "FW"
             ? "player-roster-card--fw"
             : "";
+  const nat =
+    p.nationality
+      ? `<span class="player-roster-nat" title="Nationality">${esc(p.nationality)}</span>`
+      : "";
   const metaParts = [
-    `<span class="player-roster-pos player-roster-pos--${esc(posKey.toLowerCase() || "na")}">${esc(p.pos)}</span>`,
-    `<span class="player-roster-role">${esc(p.role ?? "")}</span>`,
+    overview && clubName ? clubMeta : "",
+    `<span class="player-roster-pos player-roster-pos--${esc(posKey.toLowerCase() || "na")}">${esc(p.pos || "—")}</span>`,
+    `<span class="player-roster-role">${esc(p.role ?? "—")}</span>`,
+    nat,
     p.displayLastName
-      ? `<span class="player-roster-pitch-label" title="Short name shown on pitch lineups">Pitch label: ${esc(p.displayLastName)}</span>`
+      ? `<span class="player-roster-pitch-label" title="Short name shown on pitch lineups">Pitch: ${esc(p.displayLastName)}</span>`
       : "",
-    clubMeta,
+    !overview ? clubMeta : "",
   ].filter(Boolean);
   const capBadge = rosterPlayerIsCaptain(p)
     ? `<span class="player-roster-cap" title="Club captain">C</span>`
     : "";
   const flag = p.flag ? `<span class="player-roster-flag" aria-hidden="true">${esc(p.flag)}</span>` : "";
-  return `<article class="player-roster-card player-sort-row ${posClass}" draggable="true" data-player-id="${esc(p.id)}" data-search="${esc(adminPlayerSearchHaystack(p))}">
-    <span class="player-drag-handle" title="Drag to reorder squad list" aria-hidden="true">
+  const igGap = typeof playerHasInstagramLink === "function" ? !playerHasInstagramLink(p) && !p.instagramNone : !String(p.instagram ?? "").trim() && !p.instagramNone;
+  const searchHay =
+    overview && clubName
+      ? `${adminPlayerSearchHaystack(p)} ${clubName}`.toLowerCase()
+      : adminPlayerSearchHaystack(p);
+  const dragHandle = overview
+    ? `<span class="player-roster-crest-slot" aria-hidden="true">${adminTeamCrestHtml(team)}</span>`
+    : `<span class="player-drag-handle" title="Drag to reorder squad list" aria-hidden="true">
       <svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="3" r="1.6"/><circle cx="10" cy="3" r="1.6"/><circle cx="4" cy="9" r="1.6"/><circle cx="10" cy="9" r="1.6"/><circle cx="4" cy="15" r="1.6"/><circle cx="10" cy="15" r="1.6"/></svg>
-    </span>
+    </span>`;
+  const actions = overview
+    ? `<div class="admin-row-actions player-roster-actions">
+        <button type="button" class="mw-btn-ghost players-row-btn" data-edit-player="${esc(p.id)}">Edit</button>
+        <button type="button" class="mw-btn-ghost players-row-btn" data-open-player-squad="${esc(p.teamId)}" data-focus-player="${esc(p.id)}" title="Open this club’s squad">Open squad</button>
+      </div>`
+    : `<div class="admin-row-actions player-roster-actions">
+        <button type="button" class="mw-btn-ghost players-row-btn" data-edit-player="${esc(p.id)}">Edit</button>
+        <button type="button" class="mw-btn-ghost players-row-btn players-row-btn--transfer" data-transfer-player="${esc(p.id)}" title="Transfer to another club">Transfer</button>
+        <button type="button" class="mw-btn-danger players-row-btn" data-del-player="${esc(p.id)}">Remove</button>
+      </div>`;
+  return `<article class="player-roster-card${overview ? " player-roster-card--overview" : " player-sort-row"} ${posClass}" ${overview ? "" : 'draggable="true"'} data-player-id="${esc(p.id)}" data-team-id="${esc(p.teamId)}" data-pos="${esc(posKey)}" data-ig-gap="${igGap ? "1" : "0"}" data-search="${esc(searchHay)}">
+    ${dragHandle}
     <div class="player-roster-body">
       <div class="player-roster-line">
         <span class="player-roster-num${hasJerseyNumber(p.number) ? "" : " player-roster-num--empty"}">${esc(formatJerseyNumber(p.number))}</span>
         <div class="player-roster-copy">
           <div class="admin-player-name-inner">
-            ${flag}<strong class="admin-player-name">${esc(stripCaptainSuffix(p.name))}</strong>${capBadge}${adminPlayerInstagramBadge(p)}
+            ${flag}<strong class="admin-player-name">${esc(stripCaptainSuffix(p.name))}</strong>${capBadge}${adminPlayerInstagramBadge(p)}${igGap ? `<span class="player-roster-ig-gap" title="Instagram missing">No IG</span>` : ""}
           </div>
           <div class="player-roster-meta">${metaParts.join('<span class="player-roster-meta-sep" aria-hidden="true">·</span>')}</div>
         </div>
       </div>
-      <div class="admin-row-actions player-roster-actions">
-        <button type="button" class="mw-btn-ghost players-row-btn" data-edit-player="${esc(p.id)}">Edit</button>
-        <button type="button" class="mw-btn-ghost players-row-btn players-row-btn--transfer" data-transfer-player="${esc(p.id)}" title="Transfer to another club">Transfer</button>
-        <button type="button" class="mw-btn-danger players-row-btn" data-del-player="${esc(p.id)}">Remove</button>
-      </div>
+      ${actions}
     </div>
   </article>`;
 }
@@ -1114,7 +1402,13 @@ function renderNav() {
       const next = b.getAttribute("data-tab");
       if (next === activeTab) return;
       if (!confirmLeaveLeagueForm()) return;
+      if (!confirmLeaveMatchPosWorkspace()) return;
       if (activeTab === "leagues") leagueFormDirty = false;
+      if (matchPosWorkspaceDirty()) {
+        playerMatchPosDirty = false;
+        clubMatchPosDirty = false;
+      }
+      if (next !== "players" && next !== "league") clearPhase9dContext();
       activeTab = next;
       renderNav();
       renderPanel();
@@ -1324,6 +1618,74 @@ function overviewTmHealthHtml() {
   </section>`;
 }
 
+function overviewSyncStatusHtml() {
+  const storage =
+    typeof FCDataStore.getStorageSafetyStatus === "function"
+      ? FCDataStore.getStorageSafetyStatus()
+      : { level: "ok", mb: "—", message: "Storage estimate unavailable.", warnAt: 0, highAt: 0 };
+  const saveErr =
+    typeof FCDataStore.getLastSaveError === "function" ? FCDataStore.getLastSaveError() : null;
+  const sync = overviewSyncStatus;
+  const loading = overviewSyncStatusLoading;
+  const levelClass =
+    storage.level === "high" ? "is-high" : storage.level === "warn" ? "is-warn" : "is-ok";
+  let syncBody = `<p class="admin-muted mb-0">${
+    loading
+      ? "Checking data.json / Firebase (read-only)…"
+      : "Click <strong>Check sync status</strong> to compare local vs published sources. Counts alone never prove equality."
+  }</p>`;
+  if (sync && !loading) {
+    const d = sync.positionDiffVsJson;
+    syncBody = `
+      <ul class="overview-sync-list">
+        <li><strong>Local</strong> · rev ${esc(String(sync.local?.revision ?? "—"))} · ${sync.local?.positions ?? "—"} positions · ${esc(sync.local?.revisionLabel || "")}</li>
+        <li><strong>data.json</strong> · ${
+          sync.dataJson?.available
+            ? `rev ${esc(String(sync.dataJson.revision))} · ${sync.dataJson.positions} positions`
+            : `unavailable (${esc(sync.dataJson?.error || "—")})`
+        }</li>
+        <li><strong>Firebase</strong> · ${
+          sync.firebase?.available
+            ? `rev ${esc(String(sync.firebase.revision))} · ${sync.firebase.positions} positions`
+            : `not verified (${esc(sync.firebase?.error || "—")})`
+        }</li>
+        ${
+          d
+            ? `<li><strong>Position ID diff vs data.json</strong> · shared ${d.shared} · local-only ${d.localOnlyCount} · published-only ${d.publishedOnlyCount} · value diffs ${d.valueDiffCount}</li>`
+            : ""
+        }
+        <li><strong>Verdict</strong> · <code>${esc(sync.verdict || "unknown")}</code></li>
+      </ul>
+      <div class="overview-sync-msgs">${(sync.messages || []).map((m) => `<p class="mb-0">${esc(m)}</p>`).join("")}</div>`;
+  }
+  return `
+    <section class="overview-card overview-sync" aria-label="Publish and storage status">
+      <div class="overview-card__stripe overview-card__stripe--data" aria-hidden="true"></div>
+      <div class="overview-card-head">
+        <div class="overview-card-head__icon overview-card-head__icon--data" aria-hidden="true"></div>
+        <div>
+          <h3>Sync &amp; storage health</h3>
+          <p>Read-only checks. Never auto-publishes or overwrites newer sources.</p>
+        </div>
+      </div>
+      <div class="overview-storage ${levelClass}">
+        <strong>~${esc(String(storage.mb))} MB</strong> estimated local dataset
+        <span class="admin-muted"> · soft warn ${Math.round(((storage.warnAt || 0) / 1048576) * 10) / 10} MB / high ${Math.round(((storage.highAt || 0) / 1048576) * 10) / 10} MB (not an exact browser quota)</span>
+        <p class="mb-0">${esc(storage.message || "")}</p>
+        ${
+          saveErr
+            ? `<p class="overview-storage__error">Last localStorage save failed (${esc(saveErr.name)}): ${esc(saveErr.message)}. Export a backup if you can; do not assume the last edit persisted.</p>`
+            : ""
+        }
+      </div>
+      <div class="overview-sync-body">${syncBody}</div>
+      <div class="overview-sync-actions">
+        <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnOverviewSyncCheck"${loading ? " disabled" : ""}>${loading ? "Checking…" : "Check sync status"}</button>
+        <button type="button" class="mw-btn-ghost" id="btnOverviewBackup">Download verified backup</button>
+      </div>
+    </section>`;
+}
+
 function panelOverview() {
   const s = state();
   const leagueCount = new Set(s.teams.map((t) => t.leagueId)).size;
@@ -1351,6 +1713,7 @@ function panelOverview() {
               <button type="button" class="overview-quicknav__btn" data-overview-tab="players">Players</button>
               <button type="button" class="overview-quicknav__btn" data-overview-tab="matches">Matches</button>
               <button type="button" class="overview-quicknav__btn" data-overview-tab="transfers">Transfers</button>
+              <button type="button" class="overview-quicknav__btn" data-overview-tab="historyaudit">Data audit</button>
               <button type="button" class="overview-quicknav__btn" data-overview-tab="settings">Settings</button>
             </nav>
           </div>
@@ -1368,6 +1731,7 @@ function panelOverview() {
       </header>
 
       ${overviewTmHealthHtml()}
+      ${overviewSyncStatusHtml()}
 
       <section class="overview-section" aria-labelledby="overviewStatsTitle">
         <div class="overview-section__head">
@@ -1579,13 +1943,19 @@ function panelOverview() {
       <section class="overview-card overview-import admin-hidden" id="importCard">
         <div class="overview-card-head">
           <h3>Import JSON</h3>
-          <p>Paste exported data below. This replaces your local database and cannot be undone here — use a downloaded backup if you need to revert.</p>
+          <p>Paste exported data below. Validate first — current local data is kept until you confirm Apply. Use a downloaded backup if you might need to revert.</p>
         </div>
         <div class="admin-field">
           <textarea id="importText" class="overview-import-area" placeholder='{ "version": 1, "teams": […], … }'></textarea>
         </div>
+        <div id="importPreview" class="overview-import-preview admin-muted">${
+          overviewImportPreview
+            ? `Validated · rev ${esc(String(overviewImportPreview.dataRevision))} · players ${overviewImportPreview.players} · matches ${overviewImportPreview.matches} · positions ${overviewImportPreview.playerMatchPositions}`
+            : "Click Validate backup to preview totals before applying."
+        }</div>
         <div class="overview-import-actions">
-          <button type="button" class="admin-btn primary" id="btnImportConfirm">Apply import</button>
+          <button type="button" class="admin-btn ghost" id="btnImportValidate">Validate backup</button>
+          <button type="button" class="admin-btn primary" id="btnImportConfirm" ${overviewImportPreview ? "" : "disabled"}>Apply import</button>
           <button type="button" class="admin-btn ghost" id="btnImportCancel">Cancel</button>
         </div>
       </section>
@@ -3588,6 +3958,170 @@ function cloneLineupSlots(lineup) {
   return JSON.parse(JSON.stringify(lineup ?? []));
 }
 
+/** Roster players already placed in this side's XI (by roster id). */
+function lineupRosterIdSet(teamId, lineup) {
+  const ids = new Set();
+  for (const slot of lineup ?? []) {
+    const hit = findRosterPlayerForLineupSlot(teamId, slot);
+    if (hit?.id) ids.add(hit.id);
+  }
+  return ids;
+}
+
+/** Manual XI names (not on roster) already in the lineup. */
+function lineupManualEntries(teamId, lineup) {
+  const out = [];
+  const seen = new Set();
+  for (const slot of lineup ?? []) {
+    if (!slot || !String(slot.name ?? "").trim()) continue;
+    if (findRosterPlayerForLineupSlot(teamId, slot)) continue;
+    const key = `${Number(slot.number) || ""}|${stripCaptainSuffix(slot.name).toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      number: slot.number === "" || slot.number == null ? "" : Number(slot.number),
+      name: stripCaptainSuffix(slot.name),
+      captain: Boolean(slot.captain),
+    });
+  }
+  return out;
+}
+
+function renderLineupRosterPickHtml(side, teamId, lineup) {
+  const roster = teamId ? playersForTeam(teamId) : [];
+  const selectedIds = lineupRosterIdSet(teamId, lineup);
+  const manuals = lineupManualEntries(teamId, lineup);
+  const selectedCount = Math.min(LINEUP_SLOTS, selectedIds.size + manuals.length);
+  const rows = roster.length
+    ? roster
+        .map((p) => {
+          const checked = selectedIds.has(p.id);
+          const label = `${hasJerseyNumber(p.number) ? p.number : "—"} · ${stripCaptainSuffix(p.name)}`;
+          const meta = [p.role || p.pos || "", p.nationality || ""].filter(Boolean).join(" · ");
+          return `<label class="mw-roster-pick__row">
+            <input type="checkbox" data-roster-pick-id="${esc(p.id)}" ${checked ? "checked" : ""} />
+            <span class="mw-roster-pick__name">${esc(label)}</span>
+            ${meta ? `<span class="mw-roster-pick__meta admin-muted">${esc(meta)}</span>` : ""}
+          </label>`;
+        })
+        .join("")
+    : `<p class="admin-muted mb-0">No roster players for this club yet. Add them in Players, or use manual names below.</p>`;
+  const manualRows = manuals
+    .map((m, i) => {
+      const label = `${hasJerseyNumber(m.number) ? m.number : "—"} · ${m.name}`;
+      return `<label class="mw-roster-pick__row mw-roster-pick__row--manual" data-roster-manual-chip="${i}">
+            <input type="checkbox" data-roster-manual-keep checked />
+            <span class="mw-roster-pick__name">${esc(label)}</span>
+            <span class="mw-roster-pick__meta admin-muted">Manual</span>
+            <button type="button" class="mw-roster-pick__chip-x" data-roster-manual-remove="${i}" aria-label="Remove ${esc(m.name)}">×</button>
+            <input type="hidden" data-roster-manual-name value="${esc(m.name)}" />
+            <input type="hidden" data-roster-manual-num value="${esc(m.number === "" || m.number == null ? "" : m.number)}" />
+            <input type="hidden" data-roster-manual-cap value="${m.captain ? "1" : ""}" />
+          </label>`;
+    })
+    .join("");
+
+  return `<div class="mw-roster-pick" data-roster-pick="${side}" data-roster-team="${esc(teamId || "")}">
+      <div class="mw-roster-pick__head">
+        <div>
+          <strong>Pick starting XI</strong>
+          <p class="admin-muted mb-0">Tick up to ${LINEUP_SLOTS} from the full roster, or add a manual name (also tickable). Then <strong>Apply to slots</strong>.</p>
+        </div>
+        <span class="mw-roster-pick__count" data-roster-pick-count>${selectedCount} / ${LINEUP_SLOTS}</span>
+      </div>
+      <div class="mw-roster-pick__list">${rows}</div>
+      <div class="mw-roster-pick__manuals" data-roster-manual-list>${manualRows}</div>
+      <div class="mw-roster-pick__add">
+        <input class="mw-input" type="number" min="0" max="99" data-roster-manual-add-num placeholder="#" title="Shirt number (optional)" />
+        <input class="mw-input" type="text" data-roster-manual-add-name placeholder="Manual player name" autocomplete="off" />
+        <button type="button" class="mw-btn-ghost players-auto-btn" data-roster-manual-add="${side}">+ Add manual</button>
+      </div>
+      <div class="mw-roster-pick__actions">
+        <button type="button" class="mw-btn-primary mw-btn-primary--sm" data-roster-pick-apply="${side}">Apply to slots</button>
+        <button type="button" class="mw-btn-ghost players-auto-btn" data-roster-pick-clear="${side}">Clear picks</button>
+      </div>
+    </div>`;
+}
+
+function readRosterPickSelection(side) {
+  const root = document.querySelector(`[data-roster-pick="${side}"]`);
+  if (!root) return { ok: false, error: "Roster picker not found", picks: [] };
+  const teamId = root.getAttribute("data-roster-team") || (side === "home" ? $("#matchHome")?.value : $("#matchAway")?.value) || "";
+  const picks = [];
+  root.querySelectorAll("[data-roster-pick-id]:checked").forEach((cb) => {
+    const id = cb.getAttribute("data-roster-pick-id");
+    const p = state().players.find((x) => x.id === id);
+    if (!p || p.teamId !== teamId) return;
+    picks.push({
+      source: "roster",
+      playerId: p.id,
+      tag: "",
+      number: p.number ?? "",
+      name: stripCaptainSuffix(p.name),
+      flag: p.flag ?? "",
+      nationality: p.nationality ?? "",
+      captain: rosterPlayerIsCaptain(p),
+    });
+  });
+  root.querySelectorAll("[data-roster-manual-chip]").forEach((chip) => {
+    const keep = chip.querySelector("[data-roster-manual-keep]");
+    if (!keep?.checked) return;
+    const name = stripCaptainSuffix(chip.querySelector("[data-roster-manual-name]")?.value || "");
+    if (!name) return;
+    const numRaw = chip.querySelector("[data-roster-manual-num]")?.value;
+    const number = numRaw === "" || numRaw == null ? "" : Number(numRaw);
+    picks.push({
+      source: "manual",
+      tag: "",
+      number: Number.isFinite(number) ? number : "",
+      name,
+      flag: "",
+      nationality: "",
+      captain: chip.querySelector("[data-roster-manual-cap]")?.value === "1",
+    });
+  });
+  if (picks.length > LINEUP_SLOTS) {
+    return { ok: false, error: `Pick at most ${LINEUP_SLOTS} players (got ${picks.length})`, picks };
+  }
+  return { ok: true, teamId, picks };
+}
+
+function syncRosterPickCount(side) {
+  const root = document.querySelector(`[data-roster-pick="${side}"]`);
+  if (!root) return 0;
+  const n =
+    root.querySelectorAll("[data-roster-pick-id]:checked").length +
+    root.querySelectorAll("[data-roster-manual-keep]:checked").length;
+  const el = root.querySelector("[data-roster-pick-count]");
+  if (el) el.textContent = `${Math.min(n, LINEUP_SLOTS)} / ${LINEUP_SLOTS}`;
+  root.classList.toggle("is-full", n >= LINEUP_SLOTS);
+  return n;
+}
+
+function applyRosterPicksToEditor(side) {
+  if (side !== "home" && side !== "away") return;
+  const read = readRosterPickSelection(side);
+  if (!read.ok) return toast(read.error || "Could not read picks");
+  const form =
+    side === "home"
+      ? $("#matchFormHome")?.value?.trim() || "4-2-3-1"
+      : $("#matchFormAway")?.value?.trim() || "4-3-3";
+  const tags = getLineupFormationTags(form);
+  const lineup = read.picks.map((pick, i) => ({
+    tag: tags[i] || pick.tag || "",
+    number: pick.number,
+    name: pick.name,
+    flag: pick.flag || "",
+    nationality: pick.nationality || "",
+    captain: Boolean(pick.captain),
+  }));
+  if (!lineup.length) {
+    applyCopiedLineupToEditor(side, [], "Roster pick · cleared");
+    return;
+  }
+  applyCopiedLineupToEditor(side, lineup, `Roster pick · ${lineup.length} selected`);
+}
+
 /** Earlier matchweek lineups for this team (newest first). */
 function listLineupSources(leagueId, teamId, currentMw, excludeMatchId) {
   if (!teamId) return [];
@@ -3633,7 +4167,7 @@ function mwLineupPitchPreviewHtml(side, teamId, formation, lineup, { interactive
   if (typeof renderPitchSideHtml !== "function") {
     return `<div class="pitch pitch--empty"><span class="admin-muted">Pitch preview unavailable</span></div>`;
   }
-  return `<div class="mw-lineup-pitch-wrap${interactive ? " mw-lineup-pitch-wrap--swap" : ""}">${renderPitchSideHtml(name, form, slots, side, true, teamId || "", interactive)}</div>`;
+  return `<div class="mw-lineup-pitch-wrap${interactive ? " mw-lineup-pitch-wrap--swap" : ""}">${renderPitchSideHtml(name, form, slots, side, true, teamId || "", interactive, "viewer")}</div>`;
 }
 
 function refreshMwLineupPitchPreviews() {
@@ -3796,9 +4330,10 @@ function renderLineupEditor(side, teamId, lineup, editorOpts = {}) {
         </div>
         <div class="col-12">${copyTools}${noCopyHint}</div>
       </div>
-      <p class="mw-lineup-hint admin-muted">Drag <strong>⋮⋮</strong> to reorder players — positions stay locked to the formation (<strong>${esc(formation)}</strong>: ${esc(tagPreview)}). <strong>Copy lineup</strong> reuses a previous MW; <strong>Fetch SofaScore XI</strong> needs serve.bat.</p>
-      ${namedLineupCount(lineup) < LINEUP_SLOTS ? `<p class="fv-xi-warn">Starting XI is incomplete — ${namedLineupCount(lineup)} of 11 named. You can still save.</p>` : ""}
+      <p class="mw-lineup-hint admin-muted">Tick the roster XI below, or drag <strong>⋮⋮</strong> to reorder slots. Positions stay locked to the formation (<strong>${esc(formation)}</strong>: ${esc(tagPreview)}). <strong>Copy lineup</strong> reuses a previous MW; <strong>Fetch SofaScore XI</strong> needs serve.bat.</p>
+      ${namedLineupCount(lineup) > 0 && namedLineupCount(lineup) < LINEUP_SLOTS ? `<p class="fv-xi-warn">Optional XI — ${namedLineupCount(lineup)} of 11 named. Results can still be saved without a full lineup.</p>` : ""}
       ${lineupDuplicateNames(lineup).length ? `<p class="fv-xi-warn">Same player appears more than once in this XI.</p>` : ""}
+      ${renderLineupRosterPickHtml(side, teamId, lineup)}
       <div class="admin-lineup-grid mw-lineup-grid" data-lineup-grid="${side}">${slots}</div>
     </div>
   `;
@@ -3905,7 +4440,7 @@ function mapTmSideToLineupSlots(tmSide, teamId) {
   const tags =
     typeof TransfermarktSync !== "undefined" && TransfermarktSync.lineupTagsForFormation
       ? TransfermarktSync.lineupTagsForFormation(formation)
-      : ["GK", "LB", "CB", "CB", "RB", "DM", "CM", "CM", "LW", "AM", "CF"];
+      : ["GK", "LB", "CB", "CB", "RB", "CM", "CM", "LW", "AM", "RW", "CF"];
   return players.slice(0, 11).map((tm, i) => {
     const roster = findRosterForTmPlayer(teamId, tm);
     const name =
@@ -4219,6 +4754,11 @@ async function fetchTransfermarktGoalsAssistsForEditor() {
 function matchweekFixtureToolbarHtml(teams) {
   return `<div class="mw-fixture-toolbar">
     ${matchweekClubFilterHtml(teams)}
+    ${matchweekSearchFieldHtml()}
+    <div class="mw-fixture-chip-filters">
+      ${entryReviewFilterHtml()}
+      ${matchweekStatusFilterHtml()}
+    </div>
   </div>`;
 }
 
@@ -4236,7 +4776,7 @@ function clubLineupXiListHtml(lineup) {
     .join("");
   const n = namedLineupCount(lineup);
   const warn =
-    n < LINEUP_SLOTS ? `<p class="fv-xi-warn">Starting XI is incomplete — ${n} of 11 named.</p>` : "";
+    n > 0 && n < LINEUP_SLOTS ? `<p class="fv-xi-warn">Optional XI — ${n} of 11 named.</p>` : "";
   return `<div class="mw-xi-panel"><ol class="mw-xi-list">${items}</ol>${warn}</div>`;
 }
 
@@ -4570,6 +5110,114 @@ function bindMatchweekWorkspace() {
   }
 }
 
+function mwFixtureCardHtml(match, { clubWeeks = false } = {}) {
+  const ht = state().teams.find((t) => t.id === match.homeTeamId);
+  const at = state().teams.find((t) => t.id === match.awayTeamId);
+  const hName = ht?.name ?? "Home";
+  const aName = at?.name ?? "Away";
+  const namedGoals = p9a()?.namedGoalEvents?.(match) || (match.goalEvents ?? []).filter((g) => String(g?.scorer ?? "").trim());
+  const goals = namedGoals.length;
+  const active = matchEditId === match.id;
+  const bucket = mwFixtureStatusBucket(match);
+  const attention = mwFixtureNeedsAttention(match);
+  const crestStyle = (logo) =>
+    logo
+      ? `style="background-color:#fff;background-image:url('${esc(logo)}');background-size:68% auto;background-position:center;background-repeat:no-repeat"`
+      : 'style="background-color:#fff"';
+  const scoreHome = match.score?.[0] ?? 0;
+  const scoreAway = match.score?.[1] ?? 0;
+  const showScore = bucket !== "NS" || Number(scoreHome) + Number(scoreAway) > 0 || goals > 0;
+
+  return `
+        <div class="col-12 col-lg-6 mw-fixture-sort" data-match-id="${esc(match.id)}" draggable="${clubWeeks ? "false" : "true"}">
+        <article class="mw-fixture-card h-100 mw-fixture-card--${esc(bucket.toLowerCase())}${active ? " is-active" : ""}${attention ? " is-attention" : ""}">
+          <div class="mw-fixture-card__stripe" aria-hidden="true"></div>
+          <div class="mw-fixture-top">
+            ${clubWeeks ? "" : `<span class="player-drag-handle mw-fixture-drag" title="Drag to reorder" aria-hidden="true">⋮⋮</span>`}
+            <span class="mw-fixture-day">${esc(match.time ?? "—")}</span>
+            ${fixtureStatusBadgeHtml(match)}
+            ${fixtureAttentionBadgeHtml(match)}
+            ${active ? '<span class="mw-fixture-editing">Editing</span>' : ""}
+          </div>
+          <div class="mw-fixture-scoreline">
+            <div class="mw-fixture-club home">
+              <span class="mw-fixture-crest" ${crestStyle(ht?.logo)} aria-hidden="true"></span>
+              <span class="mw-fixture-name">${esc(hName)}</span>
+            </div>
+            <div class="mw-fixture-result${showScore ? "" : " mw-fixture-result--upcoming"}" title="${showScore ? "Score" : "Upcoming — score not required yet"}">
+              ${
+                showScore
+                  ? `<span class="mw-fixture-goals">${esc(scoreHome)}</span><span class="mw-fixture-sep">–</span><span class="mw-fixture-goals">${esc(scoreAway)}</span>`
+                  : `<span class="mw-fixture-vs">vs</span>`
+              }
+            </div>
+            <div class="mw-fixture-club away">
+              <span class="mw-fixture-crest" ${crestStyle(at?.logo)} aria-hidden="true"></span>
+              <span class="mw-fixture-name">${esc(aName)}</span>
+            </div>
+          </div>
+          <div class="mw-fixture-meta">
+            ${match.matchday && (clubWeeks || (typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter))) ? `<span class="mw-pill">${esc(match.matchday)}</span>` : ""}
+            ${fixtureFormationMetaHtml(match)}
+            ${goals ? `<span class="mw-pill mw-pill--goals">${goals} goal${goals === 1 ? "" : "s"}</span>` : bucket === "FT" && Number(scoreHome) + Number(scoreAway) === 0 ? `<span class="mw-pill">0–0</span>` : ""}
+            ${entryReviewChipHtml(match)}
+            ${match.stadium ? `<span class="mw-pill mw-pill--venue">${esc(match.stadium)}</span>` : ""}
+          </div>
+          ${fixtureGoalAssistHtml(match)}
+          ${mwFixturePositionActionsHtml(match, ht, at)}
+          <div class="mw-fixture-actions">
+            <button type="button" class="mw-btn-ghost" data-edit-mw-match="${esc(match.id)}">Edit</button>
+            <button type="button" class="mw-btn-danger" data-del-mw-match="${esc(match.id)}">Remove</button>
+          </div>
+        </article>
+        </div>`;
+}
+
+function mwFixturePositionProgressChip(match, teamId, sideLabel) {
+  const roster = teamId ? playersForTeam(teamId) : [];
+  const prog =
+    p9d()?.clubMatchRecordingProgress?.({
+      matchId: match.id,
+      teamId,
+      rosterPlayers: roster,
+      records: playerPositionRecords(),
+    }) || null;
+  if (!prog) return "";
+  const title = prog.eligibleAvailable
+    ? `Recording progress for ${sideLabel}: ${prog.recorded} of ${prog.eligible} roster players have a saved status (Played needs position · DNP · Unknown). Not match participation.`
+    : `Recording progress for ${sideLabel}: roster denominator unavailable — showing recorded count only. Not match participation.`;
+  const incomplete = prog.needPos ? ` · ${prog.needPos} incomplete` : "";
+  const openBit =
+    prog.eligibleAvailable && prog.open != null ? ` · ${prog.open} not recorded` : "";
+  return `<span class="mw-pos-progress" title="${esc(title)}"><span class="mw-pos-progress__side">${esc(sideLabel)}</span> <strong>${esc(prog.ratioLabel)}</strong>${esc(incomplete)}${esc(openBit)}</span>`;
+}
+
+function mwFixturePositionActionsHtml(match, ht, at) {
+  const completed = p9d()?.isFixtureCompletedForPositions?.(match) ?? ["FT", "AET", "PEN", "AWD"].includes(String(match?.status || "").toUpperCase());
+  const focus = phase9dContext?.focusMatchId === match.id || matchEditId === match.id;
+  const progress =
+    completed
+      ? `<div class="mw-pos-progress-row" aria-label="Position recording progress">
+          ${mwFixturePositionProgressChip(match, match.homeTeamId, "Home")}
+          ${mwFixturePositionProgressChip(match, match.awayTeamId, "Away")}
+        </div>`
+      : "";
+  if (!completed) {
+    return `<div class="mw-fixture-pos-actions">
+      <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" disabled title="Available after FT / AET / PEN / AWD">Record player positions</button>
+      <span class="admin-muted mw-fixture-pos-hint">Finish the fixture first</span>
+    </div>`;
+  }
+  return `<div class="mw-fixture-pos-actions${focus ? " is-focus" : ""}">
+      <span class="mw-fixture-pos-label">Record player positions</span>
+      <div class="mw-fixture-pos-btns">
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-record-pos-match="${esc(match.id)}" data-record-pos-side="home" title="Open ${esc(ht?.name || "home")} match-position workspace">Home · ${esc(ht?.name || "Home")}</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-record-pos-match="${esc(match.id)}" data-record-pos-side="away" title="Open ${esc(at?.name || "away")} match-position workspace">Away · ${esc(at?.name || "Away")}</button>
+      </div>
+      ${progress}
+    </div>`;
+}
+
 function renderFixtureCards(matches) {
   if (mwFixturesView === "lineups") mwFixturesView = "matches";
   const weekList = matches ?? [];
@@ -4578,7 +5226,8 @@ function renderFixtureCards(matches) {
   if (mwFixturesView === "workspace") return renderMatchweekWorkspace(weekList);
   if (mwFixturesView === "lineups") return renderClubLineupCards(weekList);
   const clubWeeks = Boolean(mwClubFilter);
-  const filtered = weekList.filter((m) => matchPassesClubFilter(m));
+  const teamNames = mwTeamNameLookup();
+  const filtered = weekList.filter((m) => matchPassesMwListFilters(m, teamNames));
   const toolbar = matchweekFixtureToolbarHtml(teams);
   if (!weekList.length) {
     if (clubWeeks) {
@@ -4601,61 +5250,34 @@ function renderFixtureCards(matches) {
     return `${toolbar}
       <div class="matchweek-empty">
         <p class="matchweek-empty__title">No fixtures match these filters</p>
-        <p class="matchweek-empty__text">Try another club, or clear the club filter.</p>
+        <p class="matchweek-empty__text">Try another club, status, search, or clear filters.</p>
       </div>`;
   }
 
-  return `${toolbar}<div class="row g-2 g-md-3 mw-fixture-list">${filtered
-    .map((match) => {
-      const ht = state().teams.find((t) => t.id === match.homeTeamId);
-      const at = state().teams.find((t) => t.id === match.awayTeamId);
-      const hName = ht?.name ?? "Home";
-      const aName = at?.name ?? "Away";
-      const goals = (match.goalEvents ?? []).length;
-      const active = matchEditId === match.id;
-      const crestStyle = (logo) =>
-        logo
-          ? `style="background-color:#fff;background-image:url('${esc(logo)}');background-size:68% auto;background-position:center;background-repeat:no-repeat"`
-          : 'style="background-color:#fff"';
-
-      return `
-        <div class="col-12 col-lg-6 mw-fixture-sort" data-match-id="${esc(match.id)}" draggable="true">
-        <article class="mw-fixture-card h-100${active ? " is-active" : ""}">
-          <div class="mw-fixture-card__stripe" aria-hidden="true"></div>
-          <div class="mw-fixture-top">
-            ${clubWeeks ? "" : `<span class="player-drag-handle mw-fixture-drag" title="Drag to reorder" aria-hidden="true">⋮⋮</span>`}
-            <span class="mw-fixture-day">${esc(match.time ?? "—")}</span>
-            ${active ? '<span class="mw-fixture-editing">Editing</span>' : ""}
-          </div>
-          <div class="mw-fixture-scoreline">
-            <div class="mw-fixture-club home">
-              <span class="mw-fixture-crest" ${crestStyle(ht?.logo)} aria-hidden="true"></span>
-              <span class="mw-fixture-name">${esc(hName)}</span>
-            </div>
-            <div class="mw-fixture-result">
-              <span class="mw-fixture-goals">${esc(match.score?.[0] ?? 0)}</span>
-              <span class="mw-fixture-sep">–</span>
-              <span class="mw-fixture-goals">${esc(match.score?.[1] ?? 0)}</span>
-            </div>
-            <div class="mw-fixture-club away">
-              <span class="mw-fixture-crest" ${crestStyle(at?.logo)} aria-hidden="true"></span>
-              <span class="mw-fixture-name">${esc(aName)}</span>
-            </div>
-          </div>
-          <div class="mw-fixture-meta">
-            ${match.matchday && (clubWeeks || (typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter))) ? `<span class="mw-pill">${esc(match.matchday)}</span>` : ""}
-            ${goals ? `<span class="mw-pill mw-pill--goals">${goals} goal${goals === 1 ? "" : "s"}</span>` : ""}
-            ${match.stadium ? `<span class="mw-pill mw-pill--venue">${esc(match.stadium)}</span>` : ""}
-          </div>
-          ${fixtureGoalAssistHtml(match)}
-          <div class="mw-fixture-actions">
-            <button type="button" class="mw-btn-ghost" data-edit-mw-match="${esc(match.id)}">Edit</button>
-            <button type="button" class="mw-btn-danger" data-del-mw-match="${esc(match.id)}">Remove</button>
-          </div>
-        </article>
-        </div>`;
+  // Date headings follow existing list order (no regroup) so drag-reorder IDs stay stable.
+  const dateCounts = new Map();
+  for (const m of filtered) {
+    const key = String(m?.time ?? "").trim() || "Date TBD";
+    dateCounts.set(key, (dateCounts.get(key) || 0) + 1);
+  }
+  const dateKeys = [...dateCounts.keys()];
+  const useHeadings = dateKeys.length > 1 || (dateKeys.length === 1 && dateKeys[0] !== "Date TBD");
+  let lastDate = null;
+  const cards = filtered
+    .map((m) => {
+      const dateLabel = String(m?.time ?? "").trim() || "Date TBD";
+      let heading = "";
+      if (useHeadings && dateLabel !== lastDate) {
+        lastDate = dateLabel;
+        heading = `<div class="col-12 mw-fixture-date-heading" aria-label="${esc(dateLabel)}">
+            <h4 class="mw-fixture-date-group__title"><span>${esc(dateLabel)}</span><span class="mw-fixture-date-group__count">${dateCounts.get(dateLabel) || 0}</span></h4>
+          </div>`;
+      }
+      return heading + mwFixtureCardHtml(m, { clubWeeks });
     })
-    .join("")}</div>`;
+    .join("");
+
+  return `${toolbar}<div class="row g-2 g-md-3 mw-fixture-list">${cards}</div>`;
 }
 
 function nationalityDatalistHtml() {
@@ -5325,9 +5947,10 @@ function tmMatchdaySyncPanelHtml(matchweek) {
             .filter(Boolean)
             .join(" · "),
         )}</span>
+        ${mwReviewChangeTagsHtml(["new"])}
       </div>
       <div class="players-tm-sync__actions">
-        <button type="button" class="mw-btn-primary players-tm-sync__apply" data-tm-matchday-add="${esc(key)}">Add</button>
+        <button type="button" class="mw-btn-primary players-tm-sync__apply" data-tm-matchday-add="${esc(key)}">Review add</button>
         <button type="button" class="players-tm-sync__dismiss" data-tm-matchday-ignore-add="${esc(key)}" title="Ignore" aria-label="Ignore">×</button>
       </div>
     </li>`;
@@ -5339,17 +5962,25 @@ function tmMatchdaySyncPanelHtml(matchweek) {
       .map((row) => {
         const key = tmMatchdayFixtureKey(row);
         const tm = row.tm;
+        const local = row.local;
+        const tags =
+          p9a()?.expandMatchdayChangeTags?.(row.changes, local, tm) || row.changes || [];
+        const localScore = tmMatchdayScoreLabel(local?.score);
+        const tmScore = tmMatchdayScoreLabel(tm.score);
+        const scoreNote =
+          tags.includes("score") && localScore !== tmScore
+            ? `${localScore} → ${tmScore}`
+            : tmScore;
         return `<li class="players-tm-sync__item players-tm-sync__item--update">
       <div class="players-tm-sync__copy">
         <strong>${esc(tm.homeTeamName)} vs ${esc(tm.awayTeamName)}</strong>
         <span class="players-tm-sync__meta">${esc(
-          [tmMatchdayScoreLabel(tm.score), tm.timeLabel || "", `update ${(row.changes ?? []).join(", ")}`]
-            .filter(Boolean)
-            .join(" · "),
+          [scoreNote, tm.timeLabel || local?.time || ""].filter(Boolean).join(" · "),
         )}</span>
+        ${mwReviewChangeTagsHtml(tags)}
       </div>
       <div class="players-tm-sync__actions">
-        <button type="button" class="mw-btn-ghost players-tm-sync__apply" data-tm-matchday-sync="${esc(key)}">Sync</button>
+        <button type="button" class="mw-btn-ghost players-tm-sync__apply" data-tm-matchday-sync="${esc(key)}">Review</button>
         <button type="button" class="players-tm-sync__dismiss" data-tm-matchday-ignore-update="${esc(key)}" title="Ignore" aria-label="Ignore">×</button>
       </div>
     </li>`;
@@ -5396,7 +6027,7 @@ function tmMatchdaySyncPanelHtml(matchweek) {
           <input id="tmMatchdaySeason" class="mw-input" type="number" min="1900" max="2100" step="1" value="${esc(tmMatchdaySeason)}" />
         </div>
         <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmMatchdayRefresh"${canCompare ? "" : " disabled"} title="${canCompare ? "Compare this matchweek with Transfermarkt (fixtures, scores, goals). Open a fixture to Fetch SofaScore XI for lineups." : localReady ? "No competition mapping for this league" : "Only available via serve.bat on your computer"}">Compare with Transfermarkt</button>
-        <button type="button" class="mw-btn-primary players-auto-btn" id="btnFetchGameweek"${canCompare ? "" : " disabled"} title="${canCompare ? "Batch fetch: Transfermarkt fixtures/scores + SofaScore goals and assists. Does not fetch starting XIs." : localReady ? "No competition mapping for this league" : "Only available via serve.bat on your computer"}">Fetch gameweek</button>
+        <button type="button" class="mw-btn-primary players-auto-btn" id="btnFetchGameweek"${canCompare ? "" : " disabled"} title="${canCompare ? "Batch fetch: Transfermarkt fixtures/scores + SofaScore goals and assists. Starting XIs are optional." : localReady ? "No competition mapping for this league" : "Only available via serve.bat on your computer"}">Fetch gameweek</button>
       </div>
       <div class="matchweek-tm-import row g-2 align-items-end mt-2">
         <div class="col-4 col-md-2">
@@ -5518,6 +6149,7 @@ function applySelectedMatchweek(num, { toastMsg = false } = {}) {
   persistOpenMwReviewFromDom();
   matchEditId = "";
   mwReviewQueueId = "";
+  mwCreatingFixture = false;
   stageMwEditorDraft(null);
   if (tmMatchdaySyncState && tmMatchdaySyncState.matchweek !== num) tmMatchdaySyncState = null;
   syncToAppArrays();
@@ -5534,21 +6166,47 @@ function bindMatchweekFilterSelect() {
 }
 
 function matchweekStats(matches) {
+  if (p9a()?.matchweekDashboardStats) return p9a().matchweekDashboardStats(matches);
   let goals = 0;
   let withLineups = 0;
   for (const m of matches) {
     goals += (m.goalEvents ?? []).length;
     if ((m.lineups?.home?.length ?? 0) + (m.lineups?.away?.length ?? 0) > 0) withLineups++;
   }
-  return { fixtures: matches.length, goals, withLineups };
+  return {
+    fixtures: matches.length,
+    completed: 0,
+    upcoming: 0,
+    live: 0,
+    postponed: 0,
+    needsAttention: 0,
+    goals,
+    withLineups,
+    ready: 0,
+    completionPct: null,
+  };
 }
 
 function matchweekStatChipsHtml(stats, isWc) {
   const fixtureLabel = isWc ? "Matches" : "Fixtures";
+  const pct =
+    stats.completionPct == null
+      ? ""
+      : `<span class="matchweek-stat-chip matchweek-stat-chip--complete" title="Finished fixtures with no attention flags ÷ total fixtures"><span class="matchweek-stat-chip__label">Complete</span><span class="matchweek-stat-chip__val">${stats.completionPct}%</span></span>`;
+  const attentionClass =
+    stats.needsAttention > 0
+      ? " matchweek-stat-chip--attention is-hot"
+      : " matchweek-stat-chip--attention";
   return `<div class="matchweek-stat-row" aria-label="Gameweek summary">
     <span class="matchweek-stat-chip matchweek-stat-chip--fixtures"><span class="matchweek-stat-chip__label">${fixtureLabel}</span><span class="matchweek-stat-chip__val">${stats.fixtures}</span></span>
+    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--ft" data-mw-status-filter="ft" title="Completed (FT/AET/PEN)"><span class="matchweek-stat-chip__label">Completed</span><span class="matchweek-stat-chip__val">${stats.completed ?? 0}</span></button>
+    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--ns" data-mw-status-filter="ns" title="Upcoming (NS)"><span class="matchweek-stat-chip__label">Upcoming</span><span class="matchweek-stat-chip__val">${stats.upcoming ?? 0}</span></button>
+    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--live" data-mw-status-filter="live" title="Live / HT"><span class="matchweek-stat-chip__label">Live</span><span class="matchweek-stat-chip__val">${stats.live ?? 0}</span></button>
+    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--postp" data-mw-status-filter="postp" title="Postponed"><span class="matchweek-stat-chip__label">Postponed</span><span class="matchweek-stat-chip__val">${stats.postponed ?? 0}</span></button>
+    <button type="button" class="matchweek-stat-chip${attentionClass}" data-mw-status-filter="attention" title="Missing score, score≠events, or incomplete scorers. Assists are optional."><span class="matchweek-stat-chip__label">Needs attention</span><span class="matchweek-stat-chip__val">${stats.needsAttention ?? 0}</span></button>
+    ${pct}
     <span class="matchweek-stat-chip matchweek-stat-chip--goals"><span class="matchweek-stat-chip__label">Goals</span><span class="matchweek-stat-chip__val">${stats.goals}</span></span>
-    <span class="matchweek-stat-chip matchweek-stat-chip--lineups"><span class="matchweek-stat-chip__label">Lineups</span><span class="matchweek-stat-chip__val">${stats.withLineups}</span></span>
+    <span class="matchweek-stat-chip matchweek-stat-chip--lineups" title="Optional — Starting XI is not required"><span class="matchweek-stat-chip__label">Lineups</span><span class="matchweek-stat-chip__val">${stats.withLineups}</span></span>
   </div>`;
 }
 
@@ -5635,6 +6293,14 @@ function panelLeague() {
   const leagueName = leagues().find((l) => l.id === leagueFilter)?.name ?? leagueFilter;
   const stats = matchweekStats(clubList);
   const mwBadge = isWc ? "" : `<span class="matchweek-broadcast__badge">MW ${mw}</span>`;
+  const editorOpen = isMwEditorOpen();
+  const editorSrc = editorOpen ? src : null;
+  const editorHomeId = editorSrc?.homeTeamId ?? teams[0]?.id ?? "";
+  const editorAwayId = editorSrc?.awayTeamId ?? teams[1]?.id ?? teams[0]?.id ?? "";
+  const editorHt = state().teams.find((t) => t.id === editorHomeId);
+  const editorAt = state().teams.find((t) => t.id === editorAwayId);
+  const editorPreviewH = editorSrc?.score?.[0] ?? 0;
+  const editorPreviewA = editorSrc?.score?.[1] ?? 0;
 
   return `
     <div class="mw-page matchweek-page">
@@ -5648,7 +6314,7 @@ function panelLeague() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Match center</p>
             <h2 class="mw-heading">Matchweek</h2>
-            <p class="mw-lead">${isWc ? "Set the tournament header and every fixture — scores, goals, and assists. Saved historical lineups stay available. New results do not need a full XI." : "Set the public gameweek title, dates, and every fixture — scores, goals, and assists. A full starting XI is optional."}</p>
+            <p class="mw-lead">${isWc ? "Set the tournament header and every fixture — scores, goals, and assists. Starting XI is optional; player positions are managed on the Players tab." : "Set the public gameweek title, dates, and every fixture — scores, goals, and assists. Starting XI is optional; player positions are managed on the Players tab."}</p>
             ${matchweekStatChipsHtml(stats, isWc)}
           </div>
           <aside class="mw-hero__aside">
@@ -5716,51 +6382,57 @@ function panelLeague() {
         ${renderFixtureCards(list)}
       </section>
 
-      <section class="mw-card mw-card--striped mw-editor matchweek-editor is-open" id="mwMatchEditor">
+      ${
+        editorOpen
+          ? `<section class="mw-card mw-card--striped mw-editor matchweek-editor is-open" id="mwMatchEditor">
         <div class="mw-card__stripe mw-card__stripe--transfer" aria-hidden="true"></div>
         <div class="mw-editor-head matchweek-editor-head">
           <div class="mw-card-head__icon mw-card-head__icon--editor" aria-hidden="true"></div>
           <div class="matchweek-editor-head__copy">
-            <p class="mw-eyebrow mw-eyebrow--live">${currentMwReviewItem() ? (currentMwReviewItem().mode === "update" ? "Review · update existing" : "Review · new fixture") : src ? (matchEditId ? "Editing fixture" : "New fixture") : "New fixture"}</p>
-            <h3 class="mw-editor-title">${esc(ht?.name ?? "Home")} <span class="mw-editor-score">${previewH} – ${previewA}</span> ${esc(at?.name ?? "Away")}</h3>
+            <p class="mw-eyebrow mw-eyebrow--live">${currentMwReviewItem() ? (currentMwReviewItem().mode === "update" ? "Review · update existing" : "Review · new fixture") : matchEditId ? "Editing fixture" : "New fixture"}</p>
+            <h3 class="mw-editor-title">${esc(editorHt?.name ?? "Home")} <span class="mw-editor-score">${editorPreviewH} – ${editorPreviewA}</span> ${esc(editorAt?.name ?? "Away")}</h3>
           </div>
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm matchweek-close-editor-btn" id="btnCloseMwEditor" title="Return to fixture list">Close</button>
         </div>
         ${mwReviewBannerHtml(currentMwReviewItem())}
 
-        <input type="hidden" id="matchEditId" value="${esc(currentMwReviewItem() ? (currentMwReviewItem().mode === "update" ? currentMwReviewItem().existingId || "" : "") : (src?.id ?? matchEditId ?? ""))}" />
+        <input type="hidden" id="matchEditId" value="${esc(currentMwReviewItem() ? (currentMwReviewItem().mode === "update" ? currentMwReviewItem().existingId || "" : "") : (editorSrc?.id ?? matchEditId ?? ""))}" />
         <input type="hidden" id="matchQueueId" value="${esc(mwReviewQueueId)}" />
 
         <div class="mw-editor-section">
           <h4 class="mw-section-label"><span class="mw-section-icon">①</span> Match details</h4>
           <div class="row g-2 g-md-3 mw-field-grid mw-field-grid--2">
-            <div class="col-12 col-md-6"><div class="mw-field"><label>Match day</label><input id="matchTime" class="mw-input" value="${esc(src?.time ?? "")}" placeholder="Sunday 12 May" /></div></div>
-            ${isWc ? "" : `<div class="col-12 col-md-6">${matchweekSelectField(leagueFilter, parseMwNumber(src?.matchday) || meta.matchweek || 1, {
+            <div class="col-12 col-md-6"><div class="mw-field"><label>Match day</label><input id="matchTime" class="mw-input" value="${esc(editorSrc?.time ?? "")}" placeholder="Sunday 12 May" /></div></div>
+            ${isWc ? "" : `<div class="col-12 col-md-6">${matchweekSelectField(leagueFilter, parseMwNumber(editorSrc?.matchday) || meta.matchweek || 1, {
               id: "matchMw",
               label: "Gameweek",
               fieldClass: "mw-field mb-0",
             })}<p class="mw-field-note admin-muted">This fixture’s week. Saving verified status does not move it to the live matchweek at the top.</p></div>`}
             ${stageField}
-            <div class="col-12 col-md-6">${stadiumSelectField(leagueFilter, stadiumVal, {
+            <div class="col-12 col-md-6">${stadiumSelectField(leagueFilter, editorSrc?.stadium ?? "", {
               linkedOnly: true,
               note: "Only stadiums linked on <strong>Teams</strong>. Home ground is suggested when you pick the home club.",
             })}</div>
-            <div class="col-12 col-md-6"><div class="mw-field"><label>Home team</label><div class="mw-select-wrap"><select id="matchHome" class="mw-select">${teamOpts(homeId)}</select></div></div></div>
-            <div class="col-12 col-md-6"><div class="mw-field"><label>Away team</label><div class="mw-select-wrap"><select id="matchAway" class="mw-select">${teamOpts(awayId)}</select></div></div></div>
-            <div class="col-6 col-md-6"><div class="mw-field"><label>Home goals</label><input id="matchHomeScore" class="mw-input mw-input--score" type="number" min="0" value="${esc(src?.score?.[0] ?? 0)}" /></div></div>
-            <div class="col-6 col-md-6"><div class="mw-field"><label>Away goals</label><input id="matchAwayScore" class="mw-input mw-input--score" type="number" min="0" value="${esc(src?.score?.[1] ?? 0)}" /></div></div>
+            <div class="col-12 col-md-6"><div class="mw-field"><label>Home team</label><div class="mw-select-wrap"><select id="matchHome" class="mw-select">${teamOpts(editorHomeId)}</select></div></div></div>
+            <div class="col-12 col-md-6"><div class="mw-field"><label>Away team</label><div class="mw-select-wrap"><select id="matchAway" class="mw-select">${teamOpts(editorAwayId)}</select></div></div></div>
+            <div class="col-6 col-md-6"><div class="mw-field"><label>Home goals</label><input id="matchHomeScore" class="mw-input mw-input--score" type="number" min="0" value="${esc(editorSrc?.score?.[0] ?? 0)}" /></div></div>
+            <div class="col-6 col-md-6"><div class="mw-field"><label>Away goals</label><input id="matchAwayScore" class="mw-input mw-input--score" type="number" min="0" value="${esc(editorSrc?.score?.[1] ?? 0)}" /></div></div>
             <div class="col-12 col-md-6"><div class="mw-field"><label>Status</label><div class="mw-select-wrap"><select id="matchStatus" class="mw-select">
-              ${["NS", "LIVE", "FT", "AET", "PEN"].map((s) => {
-                const raw = String(src?.status ?? "NS").trim().toUpperCase() || "NS";
-                const hs = Number(src?.score?.[0]) || 0;
-                const as = Number(src?.score?.[1]) || 0;
-                const hasGoals = (src?.goalEvents?.length ?? 0) > 0;
+              ${["NS", "LIVE", "FT", "AET", "PEN", "POSTP"].map((s) => {
+                const raw = String(editorSrc?.status ?? "NS").trim().toUpperCase() || "NS";
+                const hs = Number(editorSrc?.score?.[0]) || 0;
+                const as = Number(editorSrc?.score?.[1]) || 0;
+                const hasGoals = (editorSrc?.goalEvents?.length ?? 0) > 0;
                 const cur =
-                  raw === "LIVE" || raw === "FT" || raw === "AET" || raw === "PEN" || raw === "AWD"
-                    ? raw
+                  raw === "LIVE" || raw === "FT" || raw === "AET" || raw === "PEN" || raw === "AWD" || raw === "POSTP" || raw === "POSTPONED"
+                    ? raw === "POSTPONED"
+                      ? "POSTP"
+                      : raw
                     : hs + as > 0 || hasGoals
                       ? "FT"
                       : raw;
-                return `<option value="${s}"${cur === s ? " selected" : ""}>${s === "NS" ? "NS (upcoming)" : s}</option>`;
+                const label = s === "NS" ? "NS (upcoming)" : s === "POSTP" ? "POSTP (postponed)" : s;
+                return `<option value="${s}"${cur === s ? " selected" : ""}>${label}</option>`;
               }).join("")}
             </select></div></div></div>
           </div>
@@ -5768,39 +6440,74 @@ function panelLeague() {
 
         <div class="mw-editor-section">
           <h4 class="mw-section-label"><span class="mw-section-icon">②</span> Goal events</h4>
-          <p class="mw-section-hint">Minute and side — pick scorer and assist from the squad or enter names manually. For <strong>own goals</strong>, set <strong>Side</strong> to the scorer’s team, pick the scorer, leave assist blank, and choose <strong>Own Goal</strong>. The goal is credited to the other team on the site.</p>
-          ${renderGoalEventsEditor(src?.goalEvents, homeId, awayId, src?.lineups)}
+          <p class="mw-section-hint">Minute and side — pick scorer and assist from the squad or enter names manually. Assists are optional. For <strong>own goals</strong>, set <strong>Side</strong> to the scorer’s team, pick the scorer, leave assist blank, and choose <strong>Own Goal</strong>. The goal is credited to the other team on the site.</p>
+          ${renderGoalEventsEditor(editorSrc?.goalEvents, editorHomeId, editorAwayId, editorSrc?.lineups)}
         </div>
 
         <div class="mw-editor-section">
           <h4 class="mw-section-label"><span class="mw-section-icon">③</span> Sources</h4>
-          <p class="mw-section-hint">Starting XIs are no longer stored on fixtures. Use these ids only for goals and assists. Player positions are set on the Players tab.</p>
+          <p class="mw-section-hint">Optional ids for enrichment. Goals and assists can be fetched without a starting XI. Player positions are recorded on the <strong>Players</strong> tab.</p>
           <div class="mw-tm-lineup-bar row g-2 align-items-end mb-2">
-            <div class="col-12 col-md-6">
+            <div class="col-12 col-md-6 col-xl-5">
               <div class="mw-field mb-0">
                 <label for="matchSsId">SofaScore match id / URL</label>
-                <input id="matchSsId" class="mw-input admin-url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(src?.sofaScoreEventId ?? "")}" placeholder="12436888 or sofascore.com/event/…" />
+                <input id="matchSsId" class="mw-input admin-url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(editorSrc?.sofaScoreEventId ?? "")}" placeholder="12436888 or sofascore.com/event/…" />
               </div>
             </div>
-            <div class="col-12 col-md-6">
+            <div class="col-12 col-md-6 col-xl-7 d-flex flex-wrap gap-2 align-items-center">
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnSsFetchBothLineups" title="Optional: fetch home + away starting XIs from SofaScore">Fetch both XIs from SofaScore</button>
+            </div>
+            <div class="col-12 col-md-6 col-xl-5">
               <div class="mw-field mb-0">
                 <label for="matchTmId">Transfermarkt match id / URL</label>
-                <input id="matchTmId" class="mw-input admin-url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(src?.tmMatchId ?? "")}" placeholder="4373458 or …/spielbericht/4373458" />
+                <input id="matchTmId" class="mw-input admin-url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(editorSrc?.tmMatchId ?? "")}" placeholder="4373458 or …/spielbericht/4373458" />
               </div>
             </div>
-            <div class="col-12 d-flex flex-wrap gap-2 align-items-center">
+            <div class="col-12 col-md-6 col-xl-7 d-flex flex-wrap gap-2 align-items-center">
               <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmFetchGoalsAssists" title="Fetch goals and assists from Transfermarkt match sheet">Fetch goals &amp; assists</button>
             </div>
           </div>
         </div>
 
+        <details class="mw-editor-section mw-lineups-optional"${localHasNamedLineup(editorSrc) ? " open" : ""}>
+          <summary class="mw-section-label mw-lineups-optional__summary"><span class="mw-section-icon">④</span> Optional lineups &amp; formation</summary>
+          <p class="mw-section-hint">Not required to save results. Use for historical XI enrichment only. Named XIs still seed match positions (Phase 1 protects manual rows). Positions for Squad Depth are managed on the <strong>Players</strong> tab.</p>
+          ${formationVerificationPanelHtml(editorSrc, editorHt?.name, editorAt?.name)}
+          <div class="mw-lineup-pitch-previews pitch-grid" aria-label="Lineup pitch previews">
+            <div id="mwPitchPreviewHome">${mwLineupPitchPreviewHtml("home", editorHomeId, editorSrc?.formation?.[0], editorSrc?.lineups?.home, { interactive: true })}</div>
+            <div id="mwPitchPreviewAway">${mwLineupPitchPreviewHtml("away", editorAwayId, editorSrc?.formation?.[1], editorSrc?.lineups?.away, { interactive: true })}</div>
+          </div>
+          <div class="row g-3 mw-lineups-grid">
+            <div class="col-12 col-xl-6">${renderLineupEditor("home", editorHomeId, editorSrc?.lineups?.home, { currentMw: mw, excludeMatchId: matchEditId, formation: editorSrc?.formation?.[0] })}</div>
+            <div class="col-12 col-xl-6">${renderLineupEditor("away", editorAwayId, editorSrc?.lineups?.away, { currentMw: mw, excludeMatchId: matchEditId, formation: editorSrc?.formation?.[1] })}</div>
+          </div>
+        </details>
+
+        <div class="mw-entry-review">
+          <label class="mw-entry-review__check">
+            <input id="matchEntryDone" type="checkbox"${normalizeEntryReview(editorSrc?.entryReview).status === "done" ? " checked" : ""} />
+            <span>Mark fixture verified</span>
+          </label>
+          <input id="matchEntryNote" class="mw-input" type="text" maxlength="160" value="${esc(normalizeEntryReview(editorSrc?.entryReview).note)}" placeholder="Remark (optional) — e.g. XI + goals checked" />
+        </div>
         <div class="mw-editor-footer matchweek-editor-footer">
           <button type="button" class="mw-btn-ghost" id="btnMarkMwReviewed"${currentMwReviewItem() ? "" : " disabled"}>Mark reviewed</button>
           <button type="button" class="mw-btn-primary matchweek-save-fixture-btn" id="btnSaveMwMatch">Save Match</button>
           <button type="button" class="mw-btn-ghost" id="btnSaveAllReviewedMwEditor"${mwReviewQueueForLeague().some((r) => r.reviewed) ? "" : " disabled"}>Save All Reviewed</button>
           <button type="button" class="mw-btn-ghost matchweek-cancel-fixture-btn" id="btnCancelMwMatch">Cancel</button>
         </div>
-      </section>
+      </section>`
+          : `<section class="mw-card mw-card--striped mw-editor matchweek-editor matchweek-editor--collapsed" id="mwMatchEditor" aria-label="Fixture editor">
+        <div class="mw-card__stripe mw-card__stripe--transfer" aria-hidden="true"></div>
+        <div class="matchweek-editor-collapsed">
+          <div>
+            <h3 class="matchweek-editor-collapsed__title">Fixture editor</h3>
+            <p class="matchweek-editor-collapsed__text admin-muted mb-0">Select a fixture to edit scores, goalscorers and assists — or add a new fixture. Starting XI stays optional.</p>
+          </div>
+          <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnNewMwMatchCollapsed">+ Add fixture</button>
+        </div>
+      </section>`
+      }
       <datalist id="nationalityList">${nationalityDatalistHtml()}</datalist>
     </div>
   `;
@@ -6623,7 +7330,126 @@ function confirmReplaceDepthPicks(depth) {
   return confirm(`Replace current ${count} depth pick${count === 1 ? "" : "s"}?`);
 }
 
-function applySquadDepthFromPositions() {
+function buildSquadDepthCountsByPlayer(teamId, roster) {
+  const rosterIds = new Set((roster || []).map((p) => p.id));
+  if (typeof FCDataStore.buildIndexedPositionCountsForPlayer === "function") {
+    const countsByPlayer = {};
+    for (const player of roster || []) {
+      if (!rosterIds.has(player.id)) continue;
+      countsByPlayer[player.id] = FCDataStore.buildIndexedPositionCountsForPlayer(player.id, teamId);
+    }
+    return countsByPlayer;
+  }
+  if (typeof SquadDepth.buildPositionCountsFromRecords === "function") {
+    return SquadDepth.buildPositionCountsFromRecords(state().playerMatchPositions ?? [], {
+      teamId,
+      rosterIds,
+      matches: state().matches ?? [],
+    });
+  }
+  const countsByPlayer = {};
+  for (const player of roster || []) {
+    countsByPlayer[player.id] = positionCountsForPlayer(player.id, teamId);
+  }
+  return countsByPlayer;
+}
+
+function closeSquadDepthPosPreview() {
+  squadDepthPosPreview = null;
+  const host = $("#sdPosHistoryPreview");
+  if (host) {
+    host.hidden = true;
+    host.innerHTML = "";
+  }
+}
+
+function renderSquadDepthPosPreviewPanel() {
+  const host = $("#sdPosHistoryPreview");
+  if (!host || !squadDepthPosPreview) return;
+  const { teamName, formation, proposal, mode } = squadDepthPosPreview;
+  const staleWarn = (proposal.warnings || []).map((w) => `<p class="sd-pos-preview__warn">${esc(w)}</p>`).join("");
+  const gkRows = (proposal.assignments || [])
+    .filter((a) => a.kind === "gk")
+    .map((a) => {
+      const src =
+        a.source === "history" ? "Position history" : a.source === "profile" ? "Player Info fallback" : "—";
+      const name = a.playerName || (a.empty ? "— empty —" : a.playerId);
+      const freq = a.countsSummary || (a.empty ? "" : "—");
+      const keep = a.keptManual ? `<span class="sd-pos-preview__badge sd-pos-preview__badge--keep">kept</span>` : "";
+      const repl = a.replacedManual
+        ? `<span class="sd-pos-preview__badge sd-pos-preview__badge--replace">replaces manual</span>`
+        : "";
+      return `<tr>
+        <td>${esc(a.label)}</td>
+        <td>${esc(name)} ${keep}${repl}</td>
+        <td>${esc(freq || "—")}</td>
+        <td>${esc(src)}</td>
+      </tr>`;
+    })
+    .join("");
+  const slotRows = (proposal.assignments || [])
+    .filter((a) => a.kind === "slot")
+    .map((a) => {
+      const src =
+        a.source === "history" ? "Position history" : a.source === "profile" ? "Player Info fallback" : "—";
+      const name = a.playerName || (a.empty ? "— empty —" : a.playerId);
+      const freq = a.countsSummary || (a.empty ? "" : "—");
+      const keep = a.keptManual ? `<span class="sd-pos-preview__badge sd-pos-preview__badge--keep">kept</span>` : "";
+      const repl = a.replacedManual
+        ? `<span class="sd-pos-preview__badge sd-pos-preview__badge--replace">replaces manual</span>`
+        : "";
+      return `<tr>
+        <td>${esc(a.label)}</td>
+        <td>${esc(name)} ${keep}${repl}</td>
+        <td>${esc(freq || "—")}</td>
+        <td>${esc(src)}</td>
+      </tr>`;
+    })
+    .join("");
+  const filled = SquadDepth.countDepthPlayers(proposal.depth);
+  host.hidden = false;
+  host.innerHTML = `
+    <div class="sd-pos-preview__card">
+      <div class="sd-pos-preview__head">
+        <h4 class="sd-pos-preview__title">Position history preview · ${esc(teamName)}</h4>
+        <p class="admin-muted mb-0">Formation <strong>${esc(formation)}</strong> · ${filled} proposed · not saved yet</p>
+      </div>
+      ${staleWarn}
+      <div class="sd-pos-preview__modes" role="radiogroup" aria-label="Apply mode">
+        <label class="sd-pos-preview__mode"><input type="radio" name="sdPosPreviewMode" value="all"${mode === "all" ? " checked" : ""} /> Replace all picks</label>
+        <label class="sd-pos-preview__mode"><input type="radio" name="sdPosPreviewMode" value="empty"${mode === "empty" ? " checked" : ""} /> Fill empty slots only</label>
+      </div>
+      <p class="mw-field-note admin-muted">Suggestions are not written to the team until you <strong>Apply to editor</strong>, then <strong>Save depth chart</strong>. Manual picks stay until you choose Replace all.</p>
+      <div class="sd-pos-preview__table-wrap">
+        <table class="sd-pos-preview__table">
+          <thead><tr><th>Slot</th><th>Proposed</th><th>Frequency</th><th>Source</th></tr></thead>
+          <tbody>${gkRows}${slotRows}</tbody>
+        </table>
+      </div>
+      <div class="sd-pos-preview__actions">
+        <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSdPosPreviewApply">Apply to editor</button>
+        <button type="button" class="mw-btn-ghost" id="btnSdPosPreviewRecalc">Recalculate</button>
+        <button type="button" class="mw-btn-ghost" id="btnSdPosPreviewCancel">Cancel</button>
+      </div>
+    </div>`;
+  host.querySelectorAll('input[name="sdPosPreviewMode"]').forEach((el) => {
+    el.addEventListener("change", () => {
+      if (!squadDepthPosPreview) return;
+      squadDepthPosPreview.mode = el.value;
+      openSquadDepthPosPreview(squadDepthPosPreview.mode);
+    });
+  });
+  $("#btnSdPosPreviewApply")?.addEventListener("click", applySquadDepthPosPreview);
+  $("#btnSdPosPreviewRecalc")?.addEventListener("click", () =>
+    openSquadDepthPosPreview(squadDepthPosPreview?.mode || "all"),
+  );
+  $("#btnSdPosPreviewCancel")?.addEventListener("click", () => {
+    closeSquadDepthPosPreview();
+    toast("Position history preview discarded");
+  });
+}
+
+function openSquadDepthPosPreview(mode = "all") {
   const teamId = $("#sdTeam")?.value ?? squadDepthTeamFilter;
   const team = state().teams.find((t) => t.id === teamId);
   if (!team) return;
@@ -6632,19 +7458,39 @@ function applySquadDepthFromPositions() {
     alert("Add players for this team first.");
     return;
   }
-  if (typeof FCDataStore.seedPlayerMatchPositionsFromLineups === "function") {
-    FCDataStore.seedPlayerMatchPositionsFromLineups();
-  }
-  const countsByPlayer = {};
-  for (const player of roster) countsByPlayer[player.id] = positionCountsForPlayer(player.id, team.id);
   const current = readSquadDepthFromDom();
-  if (!confirmReplaceDepthPicks(current)) return;
-  squadDepthDraft = SquadDepth.fillDepthFromPositionHistory(current, roster, countsByPlayer, {
-    replaceExisting: true,
+  const countsByPlayer = buildSquadDepthCountsByPlayer(team.id, roster);
+  const proposal = SquadDepth.proposeDepthFromPositionHistory(current, roster, countsByPlayer, {
+    mode,
+    returnMeta: true,
   });
+  squadDepthPosPreview = {
+    teamId: team.id,
+    teamName: team.name,
+    formation: current.formation,
+    mode,
+    proposal,
+    countsByPlayer,
+  };
+  renderSquadDepthPosPreviewPanel();
+}
+
+function applySquadDepthPosPreview() {
+  if (!squadDepthPosPreview?.proposal?.depth) return toast("No preview to apply");
+  const mode = squadDepthPosPreview.mode || "all";
+  const current = readSquadDepthFromDom();
+  if (mode === "all" && !confirmReplaceDepthPicks(current)) return;
+  squadDepthDraft = SquadDepth.normalizeSquadDepth(squadDepthPosPreview.proposal.depth, current.formation);
   writeSquadDepthPicksToDom(squadDepthDraft);
   refreshSquadDepthUiFromDraft();
-  toast(`Depth chart built from match positions (${SquadDepth.countDepthPlayers(squadDepthDraft)} players). Save to keep it.`);
+  closeSquadDepthPosPreview();
+  toast(
+    `Applied ${SquadDepth.countDepthPlayers(squadDepthDraft)} proposed picks to the editor. Click Save depth chart to keep them.`,
+  );
+}
+
+function applySquadDepthFromPositions() {
+  openSquadDepthPosPreview(SquadDepth.countDepthPlayers(readSquadDepthFromDom()) ? "empty" : "all");
 }
 
 function applySquadDepthAutoFill() {
@@ -7028,7 +7874,7 @@ function panelSquadDepth() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Squad setup</p>
             <h2 class="mw-heading">Squad depth</h2>
-            <p class="mw-lead">Set the formation and pick players for the public depth chart — up to <strong>3 goalkeepers</strong> and <strong>10 positions × 2</strong>. Use <strong>Auto-fill</strong> or <strong>Seed from last XI</strong>, then check the pitch preview.</p>
+            <p class="mw-lead">Set the formation and pick players for the public depth chart — up to <strong>3 goalkeepers</strong> and <strong>10 positions × 2</strong>. Prefer <strong>Build from Position History</strong> from Players-tab match positions, or Auto-fill / Seed from XI.</p>
             <div id="sdStatChips">${team && roster.length ? squadDepthStatChipsHtml(stats) : ""}</div>
           </div>
           <aside class="mw-hero__aside">
@@ -7086,7 +7932,7 @@ function panelSquadDepth() {
             ? `
           <p class="sd-status ${meta.statusClass}" id="sdStatus" aria-live="polite">${esc(meta.statusText)}</p>
           <div class="sd-toolbar">
-            <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdFromPositions" title="Rank this chart from recorded match positions. Does not change those records or player profiles.">Build from match positions</button>
+            <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdFromPositions" title="Propose depth from Players-tab played positions. Preview first — does not auto-save or change profiles.">Build from Position History</button>
             <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdAutoFill" title="Place squad by position/role">Auto-fill by role</button>
             <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdSeedLineup" title="${esc(seedHint)}">Seed from last XI</button>
             <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdSeedTm" title="${
@@ -7098,6 +7944,7 @@ function panelSquadDepth() {
             }"${tmSeedMatch && tmSyncLocalProxyReady() ? "" : " disabled"}>Seed from TM XI</button>
             <span class="sd-toolbar__hint admin-muted">${esc(seedHint)}</span>
           </div>
+          <div id="sdPosHistoryPreview" class="sd-pos-preview" hidden></div>
           <div class="sd-workspace">
             <div class="sd-editor-grid">
               <section class="sd-block sd-block--gk">
@@ -8852,56 +9699,168 @@ function panelPlayers() {
   const teams = teamsForLeague(leagueFilter);
   const isWorldCup = leagueFilter === "worldcup";
   const leagueName = leagues().find((l) => l.id === leagueFilter)?.name ?? leagueFilter;
+  const isOverview = playersViewMode !== "squad";
   if (!teams.length) {
     playerTeamFilter = "";
     playerTransferPickId = "";
-  } else if (!teams.some((t) => t.id === playerTeamFilter)) {
-    playerTeamFilter = teams[0].id;
-    playerTransferPickId = "";
-    playerSearchQuery = "";
-    clearTmSyncState();
-  } else if (
-    playerTransferPickId &&
-    !playersForTeam(playerTeamFilter).some((p) => p.id === playerTransferPickId)
-  ) {
+    playersOverviewClubFilter = "";
+  } else if (playersOverviewClubFilter && !teams.some((t) => t.id === playersOverviewClubFilter)) {
+    playersOverviewClubFilter = "";
+  }
+  if (!isOverview) {
+    if (!teams.length) {
+      playerTeamFilter = "";
+      playerTransferPickId = "";
+    } else if (!teams.some((t) => t.id === playerTeamFilter)) {
+      playerTeamFilter = teams[0].id;
+      playerTransferPickId = "";
+      playerSearchQuery = "";
+      clearTmSyncState();
+    } else if (
+      playerTransferPickId &&
+      !playersForTeam(playerTeamFilter).some((p) => p.id === playerTransferPickId)
+    ) {
+      playerTransferPickId = "";
+    }
+  } else if (playerTeamFilter && !teams.some((t) => t.id === playerTeamFilter)) {
+    playerTeamFilter = "";
     playerTransferPickId = "";
   }
+
   const teamId = playerTeamFilter;
   const teamOpts = teamOptionTags(teams, teamId, { igGaps: true });
-  const addTeamId = $("#playerEditId")?.value ? $("#playerTeam")?.value || teamId : teamId;
+  const overviewClubOpts = `<option value="">All clubs</option>${teamOptionTags(teams, playersOverviewClubFilter, { igGaps: true })}`;
+  const addTeamId = $("#playerEditId")?.value
+    ? $("#playerTeam")?.value || teamId || teams[0]?.id || ""
+    : teamId || teams[0]?.id || "";
   const addTeamOpts = teamOptionTags(teams, addTeamId, { igGaps: true });
-  const players = teamId ? playersForTeam(teamId) : [];
+  const leaguePlayers = leaguePlayersForAdmin(leagueFilter);
+  const teamNameById = Object.fromEntries(teams.map((t) => [t.id, t.name]));
+  const overviewStats =
+    p9b()?.playersOverviewStats?.(leaguePlayers, teams) || {
+      total: leaguePlayers.length,
+      clubs: new Set(leaguePlayers.map((p) => p.teamId)).size,
+      pos: squadPositionBreakdown(leaguePlayers),
+      igMissing: leaguePlayers.filter((p) => !playerHasInstagramLink(p) && !p.instagramNone).length,
+    };
+
+  const squadPlayers = teamId ? playersForTeam(teamId) : [];
   const team = teams.find((t) => t.id === teamId);
   const teamName = team?.name ?? "—";
-  const playerCount = players.length;
-  const igMissing = teamId ? teamMissingInstagramCount(teamId) : 0;
-  const posBreak = squadPositionBreakdown(players);
+  const playerCount = squadPlayers.length;
+  const igMissing = teamId ? teamMissingInstagramCount(teamId) : overviewStats.igMissing;
+  const posBreak = isOverview ? overviewStats.pos : squadPositionBreakdown(squadPlayers);
+
+  // Search is applied live in the DOM; club / position / IG filters are applied here.
+  const filteredOverview = isOverview
+    ? p9b()?.filterLeaguePlayers?.(leaguePlayers, {
+        teams,
+        teamNameById,
+        query: "",
+        clubId: playersOverviewClubFilter,
+        posGroup: playersPosFilter,
+        igGapOnly: playersIgGapOnly,
+      }) ||
+      leaguePlayers.filter((p) => {
+        if (playersOverviewClubFilter && p.teamId !== playersOverviewClubFilter) return false;
+        if (playersPosFilter !== "all" && String(p.pos ?? "").toUpperCase() !== playersPosFilter) return false;
+        if (playersIgGapOnly && (playerHasInstagramLink(p) || p.instagramNone)) return false;
+        return true;
+      })
+    : [];
+  const overviewList = isOverview
+    ? p9b()?.sortPlayersForOverview?.(filteredOverview, teamNameById) || filteredOverview
+    : [];
+
+  // Squad always renders full club roster so drag-reorder keeps complete ID order;
+  // position / IG / search filters hide cards in the DOM.
+  const filteredSquad = !isOverview && teamId ? squadPlayers : [];
+
   const dragHint = isWorldCup
     ? " Drag the <strong>⠿</strong> handle on a row to reorder. For World Cup squads, set each player’s <strong>club</strong> (domestic team)."
     : " Drag the <strong>⠿</strong> handle on a row to reorder the squad list. Order saves when you drop a row and appears on the public site. <strong>Transfer</strong> moves a player to another club.";
-  const posChipsHtml =
-    teamId && playerCount
-      ? `<div class="players-pos-breakdown" aria-label="Squad by position">
-          ${["GK", "DF", "MF", "FW"]
-            .map(
-              (k) =>
-                `<span class="players-pos-chip players-pos-chip--${k.toLowerCase()}"><span class="players-pos-chip__key">${k}</span><span class="players-pos-chip__val">${posBreak[k]}</span></span>`,
-            )
-            .join("")}
-          <span class="players-pos-chip players-pos-chip--ig${igMissing ? " players-pos-chip--ig-warn" : ""}" title="${igMissing ? `${igMissing} players still need an Instagram link` : "Every player has an Instagram link"}"><span class="players-pos-chip__key">No IG</span><span class="players-pos-chip__val">${igMissing}</span></span>
-        </div>`
-      : "";
+
+  const posChipsHtml = `<div class="players-pos-breakdown" aria-label="Filter by position">
+          ${playersPosFilterChipsHtml(posBreak, { interactive: true })}
+          <button type="button" class="players-pos-chip players-pos-chip--ig${igMissing ? " players-pos-chip--ig-warn" : ""}${playersIgGapOnly ? " is-active" : ""}" data-players-ig-filter="1" aria-pressed="${playersIgGapOnly ? "true" : "false"}" title="${igMissing ? `${igMissing} players still need an Instagram link` : "Every player has an Instagram link"}"><span class="players-pos-chip__key">No IG</span><span class="players-pos-chip__val">${igMissing}</span></button>
+        </div>`;
+
+  const searchFieldHtml = teams.length
+    ? `<div class="col-12 col-md-6 col-lg-4">
+              <div class="mw-field players-search-field mb-0">
+                <label for="playerRosterSearch">${isOverview ? "Search league" : "Search squad"}</label>
+                <div class="players-search-wrap">
+                  <span class="players-search-icon" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                  </span>
+                  <input
+                    id="playerRosterSearch"
+                    class="mw-input players-search-input"
+                    type="search"
+                    inputmode="search"
+                    placeholder="${isOverview ? "Name, club, role…" : "Name, number, role…"}"
+                    value="${esc(playerSearchQuery)}"
+                    autocomplete="off"
+                    aria-describedby="playersSearchMeta"
+                  />
+                  <button type="button" class="players-search-clear${playerSearchQuery.trim() ? "" : " admin-hidden"}" id="btnClearPlayerSearch" aria-label="Clear search">×</button>
+                </div>
+                <p class="players-search-meta admin-muted admin-hidden" id="playersSearchMeta" aria-live="polite"></p>
+              </div>
+            </div>`
+    : "";
 
   const rosterBody = !teams.length
     ? `<p class="admin-muted mb-0">Add teams in the <strong>Teams</strong> tab first, then return here to manage squads.</p>`
-    : `${
-        playerCount
-          ? `<p class="players-pitch-legend admin-muted mb-2">Pitch label = short name on lineup graphics (e.g. “Raya”). Drag ⠿ to reorder; Transfer sends a player to another club.</p>`
-          : ""
-      }<div class="players-roster-wrap admin-table-wrap admin-table-wrap--sort">
-          <div class="players-roster-list" id="playersSortTbody">${players.map((p) => playerRosterCardHtml(p, isWorldCup)).join("")}</div>
+    : isOverview
+      ? `${
+          overviewList.length
+            ? `<p class="players-pitch-legend admin-muted mb-2">League-wide browse — Edit opens the player form; Open squad jumps to that club’s roster tools.</p>`
+            : ""
+        }<div class="players-roster-wrap players-roster-wrap--overview admin-table-wrap">
+          <div class="players-roster-list" id="playersSortTbody">${overviewList
+            .map((p) =>
+              playerRosterCardHtml(p, isWorldCup, {
+                mode: "overview",
+                team: teams.find((t) => t.id === p.teamId),
+              }),
+            )
+            .join("")}</div>
+          <p class="players-roster-empty${overviewList.length ? " admin-hidden" : ""}" id="playersRosterEmpty">${
+            overviewStats.total
+              ? "No players match these filters."
+              : "No players in this league yet."
+          }</p>
+        </div>`
+      : `${
+          playerCount
+            ? `<p class="players-pitch-legend admin-muted mb-2">Pitch label = short name on lineup graphics (e.g. “Raya”). Drag ⠿ to reorder; Transfer sends a player to another club.</p>`
+            : ""
+        }<div class="players-roster-wrap admin-table-wrap admin-table-wrap--sort">
+          <div class="players-roster-list" id="playersSortTbody">${filteredSquad
+            .map((p) => playerRosterCardHtml(p, isWorldCup))
+            .join("")}</div>
           <p class="players-roster-empty admin-hidden" id="playersRosterEmpty">No players match your search.</p>
         </div>`;
+
+  const heroAside = isOverview
+    ? `<div class="players-team-preview">
+              <span class="players-team-crest players-team-crest--league" aria-hidden="true">LG</span>
+              <div class="mw-hero-preview players-hero-preview">
+                <span class="mw-hero-preview-label">${esc(leagueName)}</span>
+                <strong class="mw-hero-preview-title">${overviewStats.total} player${overviewStats.total === 1 ? "" : "s"}</strong>
+                <span class="mw-hero-preview-range">${overviewStats.clubs} club${overviewStats.clubs === 1 ? "" : "s"} with players</span>
+              </div>
+            </div>`
+    : `<div class="players-team-preview">
+              ${adminTeamCrestHtml(team)}
+              <div class="mw-hero-preview players-hero-preview">
+                <span class="mw-hero-preview-label">${esc(teamName)}</span>
+                <strong class="mw-hero-preview-title">${playerCount} player${playerCount === 1 ? "" : "s"}</strong>
+                <span class="mw-hero-preview-range">${esc(leagueName)}</span>
+                ${teamId && playerCount ? `<span class="mw-hero-preview-ig">${teamInstagramGapBadgeHtml(teamId)}</span>` : ""}
+              </div>
+            </div>`;
 
   return `
     <div class="mw-page players-page">
@@ -8915,30 +9874,41 @@ function panelPlayers() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Squad roster</p>
             <h2 class="mw-heading">Players</h2>
-            <p class="mw-lead">Edit squad members, drag to set list order, and manage nationality flags for the public site.</p>
+            <p class="mw-lead">${
+              isOverview
+                ? "Browse every player in the league, then open a club squad to reorder, transfer, or sync."
+                : "Edit squad members, drag to set list order, and manage nationality flags for the public site."
+            }</p>
+            ${isOverview ? playersOverviewStatChipsHtml(overviewStats) : ""}
             ${posChipsHtml}
           </div>
           <aside class="mw-hero__aside">
-            <div class="players-team-preview">
-              ${adminTeamCrestHtml(team)}
-              <div class="mw-hero-preview players-hero-preview">
-                <span class="mw-hero-preview-label">${esc(teamName)}</span>
-                <strong class="mw-hero-preview-title">${playerCount} player${playerCount === 1 ? "" : "s"}</strong>
-                <span class="mw-hero-preview-range">${esc(leagueName)}</span>
-                ${teamId && playerCount ? `<span class="mw-hero-preview-ig">${teamInstagramGapBadgeHtml(teamId)}</span>` : ""}
-              </div>
-            </div>
+            ${heroAside}
           </aside>
         </div>
       </header>
 
       <section class="mw-card mw-card--striped">
         <div class="mw-card__stripe" aria-hidden="true"></div>
-        <div class="mw-card-head mw-card-head--icon">
+        <div class="mw-card-head mw-card-head--icon players-card-head">
           <div class="mw-card-head__icon mw-card-head__icon--squad" aria-hidden="true"></div>
-          <div>
-            <h3>Squad list</h3>
-            <p>${teams.length ? `${playerCount} in ${esc(teamName)}` : "No teams in this league yet"}.${dragHint}</p>
+          <div class="players-card-head__copy">
+            <h3>${isOverview ? "Players overview" : "Squad list"}</h3>
+            <p>${
+              !teams.length
+                ? "No teams in this league yet."
+                : isOverview
+                  ? `Showing ${overviewList.length} of ${overviewStats.total} in ${esc(leagueName)}. Search works across all clubs.`
+                  : `${playerCount} in ${esc(teamName)}.${dragHint}`
+            }</p>
+          </div>
+          <div class="players-card-head__actions">
+            ${playersViewToggleHtml()}
+            ${
+              !isOverview
+                ? `<button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnScrollAddPlayer">+ Add player</button>`
+                : `<button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnScrollAddPlayer">+ Add player</button>`
+            }
           </div>
         </div>
         <div class="players-filter-bar">
@@ -8946,47 +9916,35 @@ function panelPlayers() {
             <div class="col-12 col-md-6 col-lg-4">
               ${leagueSelect("leagueFilter", leagueFilter, "mw-field mw-field--league")}
             </div>
-            <div class="col-12 col-md-6 col-lg-4">
-              <div class="mw-field">
+            ${
+              isOverview
+                ? `<div class="col-12 col-md-6 col-lg-4">
+              <div class="mw-field mb-0">
+                <label for="playersOverviewClubFilter">Club</label>
+                <div class="mw-select-wrap">
+                  <select id="playersOverviewClubFilter" class="mw-select"${teams.length ? "" : " disabled"}>${overviewClubOpts}</select>
+                </div>
+              </div>
+            </div>`
+                : `<div class="col-12 col-md-6 col-lg-4">
+              <div class="mw-field mb-0">
                 <label for="playerTeamFilter">Team</label>
                 <div class="mw-select-wrap">
                   <select id="playerTeamFilter" class="mw-select"${teams.length ? "" : " disabled"}>${teamOpts}</select>
                 </div>
               </div>
-            </div>
-            ${
-              teams.length && teamId
-                ? `<div class="col-12 col-md-6 col-lg-4">
-              <div class="mw-field players-search-field mb-0">
-                <label for="playerRosterSearch">Search squad</label>
-                <div class="players-search-wrap">
-                  <span class="players-search-icon" aria-hidden="true">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-                  </span>
-                  <input
-                    id="playerRosterSearch"
-                    class="mw-input players-search-input"
-                    type="search"
-                    inputmode="search"
-                    placeholder="Name, number, role…"
-                    value="${esc(playerSearchQuery)}"
-                    autocomplete="off"
-                    aria-describedby="playersSearchMeta"
-                  />
-                  <button type="button" class="players-search-clear${playerSearchQuery.trim() ? "" : " admin-hidden"}" id="btnClearPlayerSearch" aria-label="Clear search">×</button>
-                </div>
-                <p class="players-search-meta admin-muted${playerSearchQuery.trim() ? "" : " admin-hidden"}" id="playersSearchMeta" aria-live="polite"></p>
-              </div>
             </div>`
-                : ""
             }
+            ${searchFieldHtml}
           </div>
         </div>
-        ${teamId ? tmSyncPanelHtml(team, teamId) : ""}
+        ${!isOverview && teamId ? tmSyncPanelHtml(team, teamId) : ""}
         ${
-          playerCount > 0
+          !isOverview && playerCount > 0
             ? `<div class="players-toolbar">
-                <div class="players-toolbar-actions">
+                <div class="players-toolbar-primary">
+                  <span class="players-toolbar-label">Roster tools</span>
+                  <div class="players-toolbar-actions players-toolbar-actions--secondary">
                   ${
                     playerCount > 1
                       ? `<button type="button" class="mw-btn-ghost players-auto-btn" id="btnAutoArrange">Auto-arrange by position</button>
@@ -8994,11 +9952,18 @@ function panelPlayers() {
                       : ""
                   }
                   <button type="button" class="mw-btn-ghost players-auto-btn" id="btnFillBlankPitchLabels">Fill blank pitch labels</button>
-                  <button type="button" class="mw-btn-danger players-auto-btn" id="btnResetClubMatchPositions" title="Clear saved match positions for every player at this club, all gameweeks">Reset match positions</button>
+                  </div>
                 </div>
+                <details class="players-toolbar-advanced">
+                  <summary>Advanced / reset</summary>
+                  <div class="players-toolbar-advanced__body">
+                    <button type="button" class="mw-btn-danger players-auto-btn" id="btnResetClubMatchPositions" title="Clear saved match positions for every player at this club, all gameweeks">Reset match positions</button>
+                    <p class="admin-muted players-toolbar-hint mb-0">Clears saved match positions for every player at this club across all gameweeks. Requires confirmation.</p>
+                  </div>
+                </details>
                 <span class="admin-muted players-toolbar-hint">${
                   playerCount > 1
-                    ? "Position / jersey tools reorder the squad. Pitch labels: one click fills empty short names from each player’s full name (keeps custom labels)."
+                    ? "Position / jersey tools reorder the squad. Pitch labels fill empty short names only."
                     : "Pitch labels: fill empty short names from the player’s full name (keeps a custom label if set)."
                 }</span>
               </div>`
@@ -9007,7 +9972,9 @@ function panelPlayers() {
         ${rosterBody}
       </section>
 
-      ${teamId ? playerIgGapSectionHtml(teamId) : ""}
+      ${!isOverview && teamId ? playerIgGapSectionHtml(teamId) : ""}
+
+      ${!isOverview && teamId ? clubMatchPosBoardHtml(teamId) : ""}
 
       <section class="mw-card mw-card--striped" id="playerTransferCard">
         <div class="mw-card__stripe mw-card__stripe--transfer" aria-hidden="true"></div>
@@ -9055,7 +10022,12 @@ function panelPlayers() {
           </div>
         </div>
         <input type="hidden" id="playerEditId" value="" />
-        <div class="row g-2 g-md-3">
+        <div id="playerProfileSummary" class="player-profile-summary admin-hidden" hidden></div>
+        <div id="playerMatchPositions" class="player-match-pos admin-hidden" hidden></div>
+        <div id="playerLineupSection" class="player-lineup admin-hidden" hidden></div>
+        <details class="players-form-details" id="playerFormDetails" open>
+          <summary class="players-form-details__summary">Player details</summary>
+        <div class="row g-2 g-md-3 players-form-fields">
           <div class="col-12 col-md-6 col-lg-4">
             <div class="mw-field">
               <label for="playerTeam">Team</label>
@@ -9162,13 +10134,12 @@ function panelPlayers() {
             </div>
           </div>
         </div>
-        <div id="playerMatchPositions" class="player-match-pos admin-hidden" hidden></div>
-        <div id="playerLineupSection" class="player-lineup admin-hidden" hidden></div>
         <div class="players-form-footer row g-2 mt-1">
           <div class="col-12 col-sm-auto">
             <button type="button" class="mw-btn-primary w-100" id="btnSavePlayer">Save player</button>
           </div>
         </div>
+        </details>
       </section>
     </div>
   `;
@@ -12256,6 +13227,8 @@ function panelMatchLog() {
       </div>
       ${matchLogSeasonTallyHtml(team, leagueFilter)}
       <div class="matchlog-footer">
+        <button type="button" class="mw-btn-ghost" id="btnMatchLogClearXi" title="Uncheck every XI box">Clear XI</button>
+        <button type="button" class="mw-btn-ghost" id="btnMatchLogFillPos" title="Fill empty Pos from each player profile role">Fill empty Pos</button>
         <button type="button" class="mw-btn-primary" id="btnSaveMatchLog">Save match log</button>
       </div>`;
   }
@@ -12450,6 +13423,1380 @@ function panelScorers() {
   `;
 }
 
+const HIST_AUDIT_ISSUE_LABELS = {
+  missing_player_id: "Missing player ID",
+  missing_player: "Missing player",
+  orphan_player_ref: "Orphan player ref (pre-Phase-5 suspect)",
+  missing_match_id: "Missing match ID",
+  missing_match: "Missing match",
+  invalid_team: "Invalid team",
+  ambiguous_club: "Blank historical club",
+  mismatched_club_fixture: "Club ≠ fixture sides",
+  duplicate_player_match: "Duplicate player–match",
+  invalid_position: "Invalid position",
+  invalid_position_tag: "Invalid position tag",
+  played_without_position: "Played without position",
+  invalid_status: "Invalid status",
+};
+
+function refreshHistAuditCache() {
+  if (typeof FCDataStore.buildPlayerMatchPositionRepairProposals !== "function") {
+    histAuditCache = { audit: FCDataStore.auditPlayerMatchPositions?.() || { issues: [], summary: {}, totalRecords: 0, validRecords: 0, attentionRecords: 0 }, proposals: [] };
+    return histAuditCache;
+  }
+  histAuditCache = FCDataStore.buildPlayerMatchPositionRepairProposals();
+  return histAuditCache;
+}
+
+function histAuditProposalForIssue(issue, proposals) {
+  const recordId =
+    issue.recordId ||
+    issue.id ||
+    (issue.playerId && issue.matchId ? `${issue.playerId}__${issue.matchId}` : "");
+  return (proposals || []).find(
+    (p) =>
+      p.recordId === recordId &&
+      (p.issueTypes || []).includes(issue.type),
+  );
+}
+
+function panelHistoryAudit() {
+  const pack = refreshHistAuditCache();
+  const audit = pack.audit || { issues: [], summary: {}, totalRecords: 0, validRecords: 0, attentionRecords: 0 };
+  const proposals = pack.proposals || [];
+  const q = histAuditSearch.trim().toLowerCase();
+  const filter = histAuditFilter || "all";
+
+  const filtered = (audit.issues || []).filter((issue) => {
+    if (filter !== "all" && issue.type !== filter) return false;
+    if (!q) return true;
+    const blob = [
+      issue.playerId,
+      issue.playerName,
+      issue.matchId,
+      issue.teamId,
+      issue.teamName,
+      issue.homeTeamName,
+      issue.awayTeamName,
+      issue.matchday,
+      issue.position,
+      issue.status,
+      issue.type,
+      HIST_AUDIT_ISSUE_LABELS[issue.type] || "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    return blob.includes(q);
+  });
+
+  const summaryChips = Object.entries(audit.summary || {})
+    .filter(([type]) => type !== "invalid_position_tag")
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(
+      ([type, n]) =>
+        `<button type="button" class="hist-audit-chip${filter === type ? " is-active" : ""}" data-hist-filter="${esc(type)}">${esc(HIST_AUDIT_ISSUE_LABELS[type] || type)} <strong>${n}</strong></button>`,
+    )
+    .join("");
+
+  const rows = filtered
+    .map((issue) => {
+      const recordId =
+        issue.recordId ||
+        (issue.playerId && issue.matchId ? `${issue.playerId}__${issue.matchId}` : `row-${issue.type}`);
+      const proposal = histAuditProposalForIssue(issue, proposals);
+      const proposalId = proposal?.id || "";
+      const checked = proposalId && histAuditSelected.has(proposalId) ? " checked" : "";
+      const canSelect = Boolean(proposal && proposal.proposed && !proposal.requiresManual);
+      const playerLabel = issue.playerName
+        ? `${esc(issue.playerName)} <code>${esc(issue.playerId)}</code>`
+        : `<code title="Unresolved player id">${esc(issue.playerId || "—")}</code>`;
+      const fixture =
+        issue.homeTeamName || issue.awayTeamName
+          ? `${esc(issue.homeTeamName || issue.homeTeamId || "?")} vs ${esc(issue.awayTeamName || issue.awayTeamId || "?")}`
+          : esc(issue.matchId || "—");
+      const suggestion = proposal
+        ? proposal.requiresManual
+          ? `<span class="hist-audit-sug hist-audit-sug--manual">Manual investigation · ${esc(proposal.confidence)}</span><div class="admin-muted hist-audit-evidence">${esc(proposal.evidence || proposal.reason || "")}</div>`
+          : `<span class="hist-audit-sug hist-audit-sug--ok">${esc(proposal.action)} · ${esc(proposal.confidence)}</span><div class="admin-muted hist-audit-evidence">${esc(proposal.evidence || proposal.reason || "")}</div>
+             <div class="hist-audit-diff"><span>Before</span> <code>${esc(JSON.stringify({ playerId: proposal.original?.playerId, teamId: proposal.original?.teamId, position: proposal.original?.position, status: proposal.original?.status }))}</code></div>
+             <div class="hist-audit-diff"><span>After</span> <code>${esc(JSON.stringify({ playerId: proposal.proposed?.playerId, teamId: proposal.proposed?.teamId, position: proposal.proposed?.position, status: proposal.proposed?.status }))}</code></div>`
+        : `<span class="hist-audit-sug hist-audit-sug--manual">Review only</span>`;
+      return `<tr data-hist-record="${esc(recordId)}">
+        <td>${canSelect ? `<input type="checkbox" data-hist-select="${esc(proposalId)}" aria-label="Select repair"${checked} />` : "—"}</td>
+        <td>${playerLabel}</td>
+        <td><code>${esc(issue.matchId || "—")}</code><div class="admin-muted">${esc(issue.matchday || "—")}${issue.matchTime ? ` · ${esc(issue.matchTime)}` : ""}</div></td>
+        <td>${fixture}</td>
+        <td>${esc(issue.teamName || issue.teamId || "—")}<div class="admin-muted"><code>${esc(issue.teamId || "")}</code></div></td>
+        <td>${esc(issue.status || "—")} / ${esc(issue.position || "—")}</td>
+        <td><span class="hist-audit-issue">${esc(HIST_AUDIT_ISSUE_LABELS[issue.type] || issue.type)}</span></td>
+        <td>${suggestion}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const applyable = proposals.filter((p) => p.proposed && !p.requiresManual).length;
+  const selectedCount = [...histAuditSelected].filter((id) => proposals.some((p) => p.id === id && p.proposed && !p.requiresManual)).length;
+  const backupNote = histAuditLastBackup
+    ? `<p class="admin-muted mb-0">Last backup in session: ${esc(histAuditLastBackup.createdAt)} · ${histAuditLastBackup.records?.length || 0} record(s)</p>`
+    : `<p class="admin-muted mb-0">No repair backup in this session yet.</p>`;
+  const applyLog = histAuditLastApplyLog
+    ? `<div class="hist-audit-log"><strong>Last apply:</strong> ${histAuditLastApplyLog.applied} changed · ${histAuditLastApplyLog.skipped} skipped · ${esc(histAuditLastApplyLog.at)}</div>`
+    : "";
+
+  return `
+    <div class="mw-page hist-audit-page">
+      <header class="mw-hero mw-hero--stadium">
+        <div class="mw-hero__atmosphere" aria-hidden="true">
+          <div class="mw-hero__glow"></div>
+          <div class="mw-hero__pitch"></div>
+        </div>
+        <div class="mw-hero__grid">
+          <div class="mw-hero__copy">
+            <p class="mw-eyebrow">Integrity</p>
+            <h2 class="mw-heading">Historical data audit</h2>
+            <p class="mw-lead">Inspect <code>playerMatchPositions</code> issues (including pre-Phase-5 orphan ids). Audit is read-only until you export a backup and confirm selected repairs. Nothing is auto-fixed.</p>
+          </div>
+          <aside class="mw-hero__aside">
+            <div class="mw-hero-preview">
+              <span class="mw-hero-preview-label">Records</span>
+              <strong class="mw-hero-preview-title">${audit.totalRecords}</strong>
+              <span class="mw-hero-preview-range">${audit.validRecords} valid · ${audit.attentionRecords} need attention · ${proposals.length} proposals</span>
+            </div>
+          </aside>
+        </div>
+      </header>
+
+      <section class="mw-card mw-card--striped">
+        <div class="mw-card__stripe mw-card__stripe--form" aria-hidden="true"></div>
+        <div class="mw-card-head">
+          <h3>Issue breakdown</h3>
+          <p>Warnings are not always errors. Orphan player refs are never auto-reassigned without your selection and confirmation.</p>
+        </div>
+        <div class="hist-audit-chips">
+          <button type="button" class="hist-audit-chip${filter === "all" ? " is-active" : ""}" data-hist-filter="all">All issues <strong>${(audit.issues || []).length}</strong></button>
+          ${summaryChips}
+        </div>
+        <div class="hist-audit-toolbar">
+          <input id="histAuditSearch" class="mw-input" type="search" placeholder="Search player id, match, club…" value="${esc(histAuditSearch)}" />
+          <button type="button" class="mw-btn-ghost" id="btnHistAuditRefresh">Re-run audit</button>
+          <button type="button" class="mw-btn-ghost" id="btnHistAuditExportIssues">Export issues JSON</button>
+        </div>
+        <div class="hist-audit-table-wrap">
+          <table class="hist-audit-table">
+            <thead>
+              <tr>
+                <th>Select</th>
+                <th>Player</th>
+                <th>Match</th>
+                <th>Fixture</th>
+                <th>Historical club</th>
+                <th>Status / pos</th>
+                <th>Issue</th>
+                <th>Suggested action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                rows ||
+                `<tr><td colspan="8" class="admin-muted">No issues in this filter${q ? " / search" : ""}.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="mw-card">
+        <div class="mw-card-head">
+          <h3>Safe repair preview</h3>
+          <p>${applyable} proposal${applyable === 1 ? "" : "s"} could be applied after backup. Duplicates and low-confidence orphans stay manual-only. Selected: <strong id="histAuditSelectedCount">${selectedCount}</strong></p>
+        </div>
+        <div class="hist-audit-repair">
+          <button type="button" class="mw-btn-ghost" id="btnHistAuditSelectApplyable">Select all applyable</button>
+          <button type="button" class="mw-btn-ghost" id="btnHistAuditClearSelect">Clear selection</button>
+          <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnHistAuditBackup" ${selectedCount ? "" : "disabled"}>1. Export backup of selected</button>
+          <label class="hist-audit-ack"><input type="checkbox" id="histAuditBackupAck"${histAuditBackupAck ? " checked" : ""}${histAuditLastBackup ? "" : " disabled"} /> I downloaded / saved the backup</label>
+          <button type="button" class="mw-btn-danger" id="btnHistAuditApply" ${selectedCount && histAuditBackupAck ? "" : "disabled"}>2. Apply selected repairs</button>
+        </div>
+        ${backupNote}
+        ${applyLog}
+        <p class="mw-field-note admin-muted mb-0">Repairs never rewrite unselected rows, never delete duplicates automatically, and never use current club alone as historical club evidence. Manual source is preserved.</p>
+      </section>
+
+      ${panelDatasetReconciliation()}
+      ${panelMatchRecovery83a()}
+      ${panelProvenance83b()}
+      ${panelSourceConflictResolution83c()}
+    </div>
+  `;
+}
+
+function panelDatasetReconciliation() {
+  const preview = recon82Cache;
+  const snap = preview?.snapshots;
+  const matches = preview?.matchCatalog;
+  const positions = preview?.positions;
+  const filter = recon82Filter || "summary";
+  const q = (recon82Search || "").trim().toLowerCase();
+
+  const summaryBlock = !preview
+    ? `<p class="admin-muted mb-0">${recon82Loading ? "Comparing local Admin data to data.json…" : recon82Error ? esc(recon82Error) : "Click “Load reconciliation preview” to compare isolated copies of local vs published. No apply/merge/import in this phase."}</p>`
+    : `<div class="recon82-meta">
+        <div><span class="admin-muted">Local</span><strong>rev ${esc(String(snap.local.revision))}</strong><div class="admin-muted">${snap.local.matches} matches · ${snap.local.positions} positions</div></div>
+        <div><span class="admin-muted">Published</span><strong>rev ${esc(String(snap.published.revision))}</strong><div class="admin-muted">${snap.published.matches} matches · ${snap.published.positions} positions</div></div>
+        <div><span class="admin-muted">Firebase</span><strong>${esc(snap.firebase?.status || "NOT_VERIFIED")}</strong></div>
+      </div>
+      <div class="recon82-chips">
+        <button type="button" class="hist-audit-chip${filter === "summary" ? " is-active" : ""}" data-recon82-filter="summary">Summary</button>
+        <button type="button" class="hist-audit-chip${filter === "pub_matches" ? " is-active" : ""}" data-recon82-filter="pub_matches">Published-only matches <strong>${matches.publishedOnly.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "local_matches" ? " is-active" : ""}" data-recon82-filter="local_matches">Local-only matches <strong>${matches.localOnly.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "match_conflicts" ? " is-active" : ""}" data-recon82-filter="match_conflicts">Shared match diffs <strong>${matches.sharedConflicts.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "dup_matches" ? " is-active" : ""}" data-recon82-filter="dup_matches">Potential duplicates <strong>${matches.potentialDuplicates.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "pub_pos" ? " is-active" : ""}" data-recon82-filter="pub_pos">Published-only positions <strong>${positions.publishedOnly.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "local_pos" ? " is-active" : ""}" data-recon82-filter="local_pos">Local-only positions <strong>${positions.localOnly.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "source" ? " is-active" : ""}" data-recon82-filter="source">Source conflicts <strong>${positions.sourceConflicts.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "position" ? " is-active" : ""}" data-recon82-filter="position">Position conflicts <strong>${positions.positionConflicts.length}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "manual" ? " is-active" : ""}" data-recon82-filter="manual">Manual investigation</button>
+      </div>`;
+
+  let tableHtml = "";
+  if (preview && filter === "summary") {
+    tableHtml = `<ul class="recon82-summary-list">
+      <li>Shared matches <strong>${matches.shared}</strong> · identical core fields <strong>${matches.sharedIdentical}</strong> · field diffs <strong>${matches.sharedConflicts.length}</strong> (see filter; often time formatting)</li>
+      <li>Published-only matches <strong>${matches.publishedOnly.length}</strong> · valid historical <strong>${matches.publishedOnly.filter((m) => m.classification === "valid_historical_match").length}</strong></li>
+      <li>Local-only matches <strong>${matches.localOnly.length}</strong> · preserve all pending review</li>
+      <li>Positions: shared <strong>${positions.shared}</strong> · business-identical <strong>${positions.sharedIdenticalBusiness}</strong> · published-only <strong>${positions.publishedOnly.length}</strong> (${positions.publishedOnlyOnSharedMatches} on shared matches / ${positions.publishedOnlyOnPublishedOnlyMatches} need match restore) · local-only <strong>${positions.localOnly.length}</strong></li>
+      <li>Conflicts: source lineup→manual <strong>${positions.sourceConflicts.length}</strong> · position value <strong>${positions.positionConflicts.length}</strong></li>
+      <li class="admin-muted">Read-only preview only — no Apply / Merge / Import / Publish controls in Phase 8.2.</li>
+    </ul>`;
+  } else if (preview && filter === "pub_matches") {
+    const rows = matches.publishedOnly.filter((m) => !q || JSON.stringify(m).toLowerCase().includes(q));
+    tableHtml = `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Match ID</th><th>Fixture</th><th>When</th><th>Score</th><th>Positions</th><th>Class</th></tr></thead><tbody>${
+      rows
+        .map(
+          (m) => `<tr>
+        <td><code>${esc(m.id)}</code><div class="admin-muted">${esc(m.leagueId)} · ${esc(m.matchday)}</div></td>
+        <td>${esc(m.homeTeamName)} vs ${esc(m.awayTeamName)}<div class="admin-muted"><code>${esc(m.homeTeamId)}</code> / <code>${esc(m.awayTeamId)}</code></div></td>
+        <td>${esc(m.time || "—")}<div class="admin-muted">${esc(m.status || "")}</div></td>
+        <td>${Array.isArray(m.score) ? esc(m.score.join("–")) : "—"}<div class="admin-muted">G ${m.goalscorers} · A ${m.assists}</div></td>
+        <td>${m.positionCount}</td>
+        <td><span class="hist-audit-sug hist-audit-sug--ok">${esc(m.classification)}</span></td>
+      </tr>`,
+        )
+        .join("") || `<tr><td colspan="6" class="admin-muted">No rows</td></tr>`
+    }</tbody></table></div>`;
+  } else if (preview && filter === "local_matches") {
+    const rows = matches.localOnly.filter((m) => !q || JSON.stringify(m).toLowerCase().includes(q));
+    tableHtml = `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Match ID</th><th>Fixture</th><th>When</th><th>Score</th><th>Positions</th><th>Class</th></tr></thead><tbody>${
+      rows
+        .map(
+          (m) => `<tr>
+        <td><code>${esc(m.id)}</code></td>
+        <td>${esc(m.homeTeamName)} vs ${esc(m.awayTeamName)}</td>
+        <td>${esc(m.time || "—")} · ${esc(m.matchday || "")}</td>
+        <td>${Array.isArray(m.score) ? esc(m.score.join("–")) : "—"}</td>
+        <td>${m.positionCount}</td>
+        <td>${esc(m.classification)}</td>
+      </tr>`,
+        )
+        .join("") || `<tr><td colspan="6" class="admin-muted">No rows</td></tr>`
+    }</tbody></table></div>`;
+  } else if (preview && filter === "match_conflicts") {
+    const rows = matches.sharedConflicts.filter((m) => !q || JSON.stringify(m).toLowerCase().includes(q));
+    tableHtml = `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Match ID</th><th>Changed</th><th>Local</th><th>Published</th></tr></thead><tbody>${
+      rows
+        .map(
+          (m) => `<tr>
+        <td><code>${esc(m.id)}</code></td>
+        <td>${esc((m.changed || []).join(", "))}</td>
+        <td class="admin-muted">${esc(m.local?.time || "")} · ${Array.isArray(m.local?.score) ? esc(m.local.score.join("–")) : ""}</td>
+        <td class="admin-muted">${esc(m.published?.time || "")} · ${Array.isArray(m.published?.score) ? esc(m.published.score.join("–")) : ""}</td>
+      </tr>`,
+        )
+        .join("") || `<tr><td colspan="4" class="admin-muted">No shared match field diffs</td></tr>`
+    }</tbody></table></div>`;
+  } else if (preview && filter === "dup_matches") {
+    const rows = matches.potentialDuplicates.filter((m) => !q || JSON.stringify(m).toLowerCase().includes(q));
+    tableHtml = `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Local ID</th><th>Published ID</th><th>Confidence</th><th>Evidence</th></tr></thead><tbody>${
+      rows
+        .map(
+          (m) => `<tr>
+        <td><code>${esc(m.localId)}</code></td>
+        <td><code>${esc(m.publishedId)}</code></td>
+        <td>${esc(m.confidence)}</td>
+        <td class="admin-muted">${esc(m.note || "")}</td>
+      </tr>`,
+        )
+        .join("") || `<tr><td colspan="4" class="admin-muted">No potential duplicates detected</td></tr>`
+    }</tbody></table></div>`;
+  } else if (preview && (filter === "pub_pos" || filter === "local_pos" || filter === "manual")) {
+    let rows =
+      filter === "local_pos"
+        ? positions.localOnly
+        : filter === "manual"
+          ? [
+              ...positions.publishedOnly.filter((r) => r.classification === "manual_investigation_required"),
+              ...positions.localOnly.filter((r) => r.classification === "manual_investigation_required"),
+              ...matches.publishedOnly.filter((m) => m.classification === "manual_investigation_required"),
+              ...matches.potentialDuplicates.filter((d) => d.confidence !== "high"),
+            ]
+          : positions.publishedOnly;
+    rows = rows.filter((r) => !q || JSON.stringify(r).toLowerCase().includes(q)).slice(0, 400);
+    tableHtml = `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Record / Match</th><th>Player</th><th>Pos / status</th><th>Source</th><th>Class</th></tr></thead><tbody>${
+      rows
+        .map((r) => {
+          if (r.localId && r.publishedId) {
+            return `<tr><td><code>${esc(r.localId)}</code> ↔ <code>${esc(r.publishedId)}</code></td><td colspan="2">Duplicate suspect</td><td>${esc(r.confidence)}</td><td>${esc(r.note || "")}</td></tr>`;
+          }
+          if (r.homeTeamName && !r.playerId) {
+            return `<tr><td><code>${esc(r.id)}</code></td><td colspan="3">${esc(r.homeTeamName)} vs ${esc(r.awayTeamName)}</td><td>${esc(r.classification)}</td></tr>`;
+          }
+          return `<tr>
+          <td><code>${esc(r.id || r.matchId || "")}</code><div class="admin-muted">${esc(r.matchId || "")}</div></td>
+          <td>${esc(r.playerName || "—")}<div class="admin-muted"><code>${esc(r.playerId || "")}</code></div></td>
+          <td>${esc(r.position || "—")} / ${esc(r.status || "—")}</td>
+          <td>${esc(r.source || "—")}</td>
+          <td>${esc(r.classification || "—")}</td>
+        </tr>`;
+        })
+        .join("") || `<tr><td colspan="5" class="admin-muted">No rows</td></tr>`
+    }</tbody></table></div>${rows.length >= 400 ? `<p class="admin-muted">Showing first 400 — export JSON for full list.</p>` : ""}`;
+  } else if (preview && (filter === "source" || filter === "position")) {
+    const rows = (filter === "source" ? positions.sourceConflicts : positions.positionConflicts)
+      .filter((r) => !q || JSON.stringify(r).toLowerCase().includes(q))
+      .slice(0, 400);
+    tableHtml = `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Player / match</th><th>Local</th><th>Published</th><th>Changed</th><th>Recommendation</th></tr></thead><tbody>${
+      rows
+        .map(
+          (r) => `<tr>
+        <td>${esc(r.playerName || "—")}<div class="admin-muted"><code>${esc(r.id)}</code></div><div class="admin-muted">${esc(r.fixture)} · ${esc(r.matchday || "")}</div></td>
+        <td>${esc(r.local?.position)} / ${esc(r.local?.status)} · ${esc(r.local?.source)}<div class="admin-muted">${esc(r.local?.updatedAt || "")}</div></td>
+        <td>${esc(r.published?.position)} / ${esc(r.published?.status)} · ${esc(r.published?.source)}<div class="admin-muted">${esc(r.published?.updatedAt || "")}</div></td>
+        <td>${esc((r.changed || []).join(", "))}</td>
+        <td class="admin-muted">${esc(r.recommendation || "")}</td>
+      </tr>`,
+        )
+        .join("") || `<tr><td colspan="5" class="admin-muted">No conflicts</td></tr>`
+    }</tbody></table></div>`;
+  }
+
+  return `
+      <section class="mw-card recon82-section">
+        <div class="mw-card-head">
+          <h3>Dataset Reconciliation</h3>
+          <p>Phase 8.2 read-only preview of local <code>fc_data_v1</code> vs published <code>data.json</code>. Compares isolated copies only. No merge, import, publish, or Firebase write.</p>
+        </div>
+        <div class="hist-audit-toolbar">
+          <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnRecon82Load" ${recon82Loading ? "disabled" : ""}>${recon82Loading ? "Loading…" : "Load reconciliation preview"}</button>
+          <input id="recon82Search" class="mw-input" type="search" placeholder="Search player, match ID, fixture…" value="${esc(recon82Search)}" ${preview ? "" : "disabled"} />
+          <button type="button" class="mw-btn-ghost" id="btnRecon82Export" ${preview ? "" : "disabled"}>Export reconciliation JSON</button>
+        </div>
+        ${summaryBlock}
+        ${tableHtml}
+      </section>`;
+}
+
+function bindDatasetReconciliation() {
+  if (activeTab !== "historyaudit") return;
+
+  $$("[data-recon82-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      recon82Filter = btn.getAttribute("data-recon82-filter") || "summary";
+      renderPanel();
+    });
+  });
+
+  $("#recon82Search")?.addEventListener("change", (e) => {
+    recon82Search = e.target.value || "";
+    renderPanel();
+  });
+  $("#recon82Search")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      recon82Search = e.target.value || "";
+      renderPanel();
+    }
+  });
+
+  $("#btnRecon82Load")?.addEventListener("click", async () => {
+    if (typeof FCDataStore.buildDatasetReconciliationAgainstDataJson !== "function") {
+      return toast("Reconciliation API unavailable");
+    }
+    recon82Loading = true;
+    recon82Error = null;
+    renderPanel();
+    try {
+      recon82Cache = await FCDataStore.buildDatasetReconciliationAgainstDataJson({ skipFirebase: true });
+      recon82Filter = "summary";
+      toast("Reconciliation preview loaded (read-only)");
+    } catch (err) {
+      recon82Error = String(err?.message || err);
+      recon82Cache = null;
+      toast("Reconciliation failed");
+    } finally {
+      recon82Loading = false;
+      renderPanel();
+    }
+  });
+
+  $("#btnRecon82Export")?.addEventListener("click", () => {
+    if (!recon82Cache) return toast("Load preview first");
+    const blob = new Blob([JSON.stringify(recon82Cache, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `phase82-reconciliation-preview-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    toast("Exported reconciliation preview JSON");
+  });
+
+  bindMatchRecovery83a();
+}
+
+function panelMatchRecovery83a() {
+  const preview = matchRec83Cache;
+  const filter = matchRec83Filter || "all";
+  const q = (matchRec83Search || "").trim().toLowerCase();
+  const tallies = preview?.tallies;
+  const candidates = preview?.candidates || [];
+  const filtered = candidates.filter((c) => {
+    if (filter === "eligible" && c.eligibility !== "eligible") return false;
+    if (filter === "blocked" && c.eligibility !== "blocked") return false;
+    if (filter === "manual" && c.eligibility !== "manual_review") return false;
+    if (!q) return true;
+    return JSON.stringify(c).toLowerCase().includes(q);
+  });
+
+  const selectedEligible = [...matchRec83Selected].filter((id) =>
+    candidates.some((c) => c.id === id && c.eligibility === "eligible"),
+  );
+  const driftNote = preview?.requiresFreshReview
+    ? `<div class="match-rec83-warn">Snapshot differs from Phase 8.2 baseline — review fresh counts before recovering.<ul>${(preview.baselineComparison?.drift || [])
+        .map((d) => `<li>${esc(d)}</li>`)
+        .join("")}</ul></div>`
+    : preview
+      ? `<p class="admin-muted mb-0">Current match catalog counts match the Phase 8.2 baseline.</p>`
+      : "";
+
+  const rows = filtered
+    .map((c) => {
+      const canSelect = c.eligibility === "eligible";
+      const checked = canSelect && matchRec83Selected.has(c.id) ? " checked" : "";
+      const badge =
+        c.eligibility === "eligible"
+          ? `<span class="hist-audit-sug hist-audit-sug--ok">eligible</span>`
+          : c.eligibility === "blocked"
+            ? `<span class="hist-audit-sug hist-audit-sug--manual">blocked</span>`
+            : `<span class="hist-audit-sug hist-audit-sug--manual">manual review</span>`;
+      return `<tr>
+        <td>${canSelect ? `<input type="checkbox" data-match-rec83-select="${esc(c.id)}" aria-label="Select ${esc(c.id)}"${checked} />` : "—"}</td>
+        <td><code>${esc(c.id)}</code><div class="admin-muted">${esc(c.leagueId)}</div></td>
+        <td>${esc(c.matchday || "—")}<div class="admin-muted">${esc(c.time || "")}</div></td>
+        <td>${esc(c.homeTeamName)} vs ${esc(c.awayTeamName)}<div class="admin-muted"><code>${esc(c.homeTeamId)}</code> / <code>${esc(c.awayTeamId)}</code></div></td>
+        <td>${Array.isArray(c.score) ? esc(c.score.join("–")) : "—"}<div class="admin-muted">${esc(c.status || "")}</div></td>
+        <td>${c.publishedPositionCount}<div class="admin-muted">not restored in 8.3A</div></td>
+        <td>${badge}<div class="admin-muted">${esc((c.reasons || []).join("; ") || "OK")}</div></td>
+      </tr>`;
+    })
+    .join("");
+
+  const backupReady = Boolean(matchRec83Backup?.json);
+  const canApply =
+    selectedEligible.length > 0 && backupReady && matchRec83BackupAck && !matchRec83Applying && preview;
+
+  const lastLog = matchRec83LastLog
+    ? `<div class="hist-audit-log"><strong>Last recovery log:</strong> ${esc(matchRec83LastLog.operationId)} · restored ${matchRec83LastLog.restoredMatchIds?.length || 0} · skipped ${matchRec83LastLog.skipped?.length || 0} · ${esc(matchRec83LastLog.at || "")}</div>`
+    : "";
+
+  return `
+      <section class="mw-card match-rec83-section">
+        <div class="mw-card-head">
+          <h3>Match Recovery</h3>
+          <p>Phase 8.3A controlled restore of <strong>published-only match catalog rows</strong> from <code>data.json</code> into local Admin. Does <strong>not</strong> restore <code>playerMatchPositions</code>. Local-only matches stay untouched. Firebase is not used.</p>
+        </div>
+        <div class="hist-audit-toolbar">
+          <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnMatchRec83Load" ${matchRec83Loading ? "disabled" : ""}>${matchRec83Loading ? "Validating…" : "Load / refresh match recovery preview"}</button>
+          <input id="matchRec83Search" class="mw-input" type="search" placeholder="Search match ID, team, matchweek…" value="${esc(matchRec83Search)}" ${preview ? "" : "disabled"} />
+        </div>
+        ${
+          !preview
+            ? `<p class="admin-muted mb-0">${matchRec83Error ? esc(matchRec83Error) : "Load a fresh preview before selecting matches. Stale Phase 8.2 counts are never applied silently."}</p>`
+            : `<div class="recon82-meta">
+                <div><span class="admin-muted">Eligible</span><strong>${tallies.eligible}</strong></div>
+                <div><span class="admin-muted">Blocked</span><strong>${tallies.blocked}</strong></div>
+                <div><span class="admin-muted">Manual review</span><strong>${tallies.manualReview}</strong></div>
+                <div><span class="admin-muted">Selected</span><strong id="matchRec83SelectedCount">${selectedEligible.length}</strong></div>
+                <div><span class="admin-muted">Will add</span><strong>${selectedEligible.length}</strong></div>
+                <div><span class="admin-muted">Existing local unchanged</span><strong>${tallies.existingLocalMatchesUnchanged}</strong></div>
+              </div>
+              ${driftNote}
+              <div class="recon82-chips">
+                <button type="button" class="hist-audit-chip${filter === "all" ? " is-active" : ""}" data-match-rec83-filter="all">All candidates <strong>${tallies.candidates}</strong></button>
+                <button type="button" class="hist-audit-chip${filter === "eligible" ? " is-active" : ""}" data-match-rec83-filter="eligible">Eligible <strong>${tallies.eligible}</strong></button>
+                <button type="button" class="hist-audit-chip${filter === "blocked" ? " is-active" : ""}" data-match-rec83-filter="blocked">Blocked <strong>${tallies.blocked}</strong></button>
+                <button type="button" class="hist-audit-chip${filter === "manual" ? " is-active" : ""}" data-match-rec83-filter="manual">Manual review <strong>${tallies.manualReview}</strong></button>
+              </div>
+              <div class="hist-audit-table-wrap">
+                <table class="hist-audit-table">
+                  <thead>
+                    <tr>
+                      <th>Select</th>
+                      <th>Match ID</th>
+                      <th>Matchweek / date</th>
+                      <th>Home vs Away</th>
+                      <th>Score</th>
+                      <th>Published positions</th>
+                      <th>Eligibility</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${rows || `<tr><td colspan="7" class="admin-muted">No candidates in this filter</td></tr>`}
+                  </tbody>
+                </table>
+              </div>
+              <div class="hist-audit-repair match-rec83-actions">
+                <button type="button" class="mw-btn-ghost" id="btnMatchRec83SelectEligible">Select all eligible</button>
+                <button type="button" class="mw-btn-ghost" id="btnMatchRec83Clear">Clear selection</button>
+                <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnMatchRec83Backup" ${selectedEligible.length ? "" : "disabled"}>1. Download exact local backup</button>
+                <label class="hist-audit-ack"><input type="checkbox" id="matchRec83BackupAck"${matchRec83BackupAck ? " checked" : ""}${backupReady ? "" : " disabled"} /> I downloaded / saved the backup</label>
+                <button type="button" class="mw-btn-danger" id="btnMatchRec83Apply" ${canApply ? "" : "disabled"}>${matchRec83Applying ? "Applying…" : "2. Restore selected matches"}</button>
+              </div>
+              <p class="mw-field-note admin-muted mb-0">Backup preserves the exact local revision (no bump on download). Recovery adds only selected published match IDs; players, teams, and all position records stay unchanged. No Firebase / publish.</p>
+              ${lastLog}`
+        }
+      </section>`;
+}
+
+function bindMatchRecovery83a() {
+  if (activeTab !== "historyaudit") return;
+
+  const syncApplyState = () => {
+    const preview = matchRec83Cache;
+    const candidates = preview?.candidates || [];
+    const selectedEligible = [...matchRec83Selected].filter((id) =>
+      candidates.some((c) => c.id === id && c.eligibility === "eligible"),
+    );
+    const countEl = $("#matchRec83SelectedCount");
+    if (countEl) countEl.textContent = String(selectedEligible.length);
+    const backupBtn = $("#btnMatchRec83Backup");
+    const applyBtn = $("#btnMatchRec83Apply");
+    const ack = $("#matchRec83BackupAck");
+    if (backupBtn) backupBtn.disabled = selectedEligible.length === 0;
+    if (ack) ack.disabled = !matchRec83Backup?.json;
+    if (applyBtn) {
+      applyBtn.disabled = !(
+        selectedEligible.length > 0 &&
+        matchRec83Backup?.json &&
+        matchRec83BackupAck &&
+        !matchRec83Applying
+      );
+    }
+  };
+
+  $$("[data-match-rec83-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      matchRec83Filter = btn.getAttribute("data-match-rec83-filter") || "all";
+      renderPanel();
+    });
+  });
+
+  $("#matchRec83Search")?.addEventListener("change", (e) => {
+    matchRec83Search = e.target.value || "";
+    renderPanel();
+  });
+  $("#matchRec83Search")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      matchRec83Search = e.target.value || "";
+      renderPanel();
+    }
+  });
+
+  $("#btnMatchRec83Load")?.addEventListener("click", async () => {
+    if (typeof FCDataStore.buildMatchRecoveryPreviewAgainstDataJson !== "function") {
+      return toast("Match recovery API unavailable");
+    }
+    matchRec83Loading = true;
+    matchRec83Error = null;
+    renderPanel();
+    try {
+      matchRec83Cache = await FCDataStore.buildMatchRecoveryPreviewAgainstDataJson();
+      matchRec83Selected = new Set();
+      matchRec83Backup = null;
+      matchRec83BackupAck = false;
+      matchRec83Filter = "all";
+      toast(
+        matchRec83Cache.requiresFreshReview
+          ? "Match recovery preview loaded — baseline drift detected; review carefully"
+          : `Match recovery preview: ${matchRec83Cache.tallies.eligible} eligible / ${matchRec83Cache.tallies.blocked} blocked`,
+      );
+    } catch (err) {
+      matchRec83Error = String(err?.message || err);
+      matchRec83Cache = null;
+      toast("Match recovery preview failed");
+    } finally {
+      matchRec83Loading = false;
+      renderPanel();
+    }
+  });
+
+  $$("[data-match-rec83-select]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const id = el.getAttribute("data-match-rec83-select");
+      if (!id) return;
+      const row = (matchRec83Cache?.candidates || []).find((c) => c.id === id);
+      if (!row || row.eligibility !== "eligible") {
+        el.checked = false;
+        return toast("Blocked / manual-review matches cannot be selected");
+      }
+      if (el.checked) matchRec83Selected.add(id);
+      else matchRec83Selected.delete(id);
+      matchRec83BackupAck = false;
+      const ack = $("#matchRec83BackupAck");
+      if (ack) ack.checked = false;
+      syncApplyState();
+    });
+  });
+
+  $("#btnMatchRec83SelectEligible")?.addEventListener("click", () => {
+    const ids = (matchRec83Cache?.candidates || [])
+      .filter((c) => c.eligibility === "eligible")
+      .map((c) => c.id);
+    matchRec83Selected = new Set(ids);
+    matchRec83BackupAck = false;
+    renderPanel();
+  });
+
+  $("#btnMatchRec83Clear")?.addEventListener("click", () => {
+    matchRec83Selected = new Set();
+    matchRec83BackupAck = false;
+    renderPanel();
+  });
+
+  $("#matchRec83BackupAck")?.addEventListener("change", (e) => {
+    matchRec83BackupAck = Boolean(e.target.checked);
+    syncApplyState();
+  });
+
+  $("#btnMatchRec83Backup")?.addEventListener("click", () => {
+    if (typeof FCDataStore.exportExactLocalBackupForRecovery !== "function") {
+      return toast("Backup API unavailable");
+    }
+    try {
+      const pack = FCDataStore.exportExactLocalBackupForRecovery();
+      matchRec83Backup = pack;
+      matchRec83BackupAck = false;
+      const blob = new Blob([pack.json], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = pack.filename;
+      a.click();
+      toast(`Backup downloaded (${pack.preview.matches} matches · checksum ${pack.checksum}) — tick acknowledgement to continue`);
+      renderPanel();
+    } catch (err) {
+      toast(String(err?.message || err));
+    }
+  });
+
+  $("#btnMatchRec83Apply")?.addEventListener("click", async () => {
+    const preview = matchRec83Cache;
+    if (!preview) return toast("Load preview first");
+    const selected = [...matchRec83Selected].filter((id) =>
+      (preview.candidates || []).some((c) => c.id === id && c.eligibility === "eligible"),
+    );
+    if (!selected.length) return toast("Select eligible matches first");
+    if (!matchRec83Backup?.json || !matchRec83BackupAck) {
+      return alert("Download an exact local backup and tick the acknowledgement before restoring matches.");
+    }
+    const list = selected.map((id) => `• ${id}`).join("\n");
+    if (
+      !confirm(
+        `Restore ${selected.length} published match${selected.length === 1 ? "" : "es"} into local Admin?\n\n` +
+          `This adds match catalog rows only. playerMatchPositions, players, and teams will not change.\n` +
+          `Existing local matches will not be overwritten.\n\nSelected IDs:\n${list.slice(0, 4000)}`,
+      )
+    ) {
+      return;
+    }
+    matchRec83Applying = true;
+    renderPanel();
+    try {
+      const result = await FCDataStore.applySelectedMatchRecovery({
+        selectedIds: selected,
+        backupAck: true,
+        confirmed: true,
+        previewFingerprint: preview.snapshots?.local?.fingerprint || null,
+        backupMeta: {
+          filename: matchRec83Backup.filename,
+          checksum: matchRec83Backup.checksum,
+          revisionPreserved: true,
+        },
+      });
+      if (!result.ok) {
+        alert(
+          `Match recovery aborted: ${result.error || "unknown"}\n${result.message || ""}\n` +
+            (result.skipped?.length ? `Skipped: ${result.skipped.map((s) => `${s.id} (${s.reason})`).join("; ")}` : ""),
+        );
+        if (result.error === "stale_snapshot") {
+          matchRec83Cache = null;
+          matchRec83Selected = new Set();
+          matchRec83Backup = null;
+          matchRec83BackupAck = false;
+        }
+        return;
+      }
+      matchRec83LastLog = result.log;
+      if (result.log) {
+        const blob = new Blob([JSON.stringify(result.log, null, 2)], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `phase83a-match-recovery-log-${result.operationId}.json`;
+        a.click();
+      }
+      syncToAppArrays();
+      matchRec83Selected = new Set();
+      matchRec83BackupAck = false;
+      matchRec83Cache = null;
+      toast(
+        `Restored ${result.restored.length} match${result.restored.length === 1 ? "" : "es"} · positions unchanged · verification ${result.verification?.ok ? "OK" : "FAILED"}`,
+      );
+    } catch (err) {
+      alert(String(err?.message || err));
+    } finally {
+      matchRec83Applying = false;
+      renderPanel();
+    }
+  });
+
+  syncApplyState();
+  bindProvenance83b();
+}
+
+function panelProvenance83b() {
+  const audit = prov83bCache;
+  const filter = prov83bFilter || "summary";
+  const q = (prov83bSearch || "").trim().toLowerCase();
+  const sum = audit?.reconciliationSummary;
+
+  let body = `<p class="admin-muted mb-0">${prov83bLoading ? "Running read-only provenance audit…" : prov83bError ? esc(prov83bError) : "Load a fresh provenance audit against current local + data.json. No Apply / Merge / Resolve."}</p>`;
+
+  if (audit) {
+    const chips = `
+      <div class="recon82-chips">
+        <button type="button" class="hist-audit-chip${filter === "summary" ? " is-active" : ""}" data-prov83b-filter="summary">Summary</button>
+        <button type="button" class="hist-audit-chip${filter === "local_matches" ? " is-active" : ""}" data-prov83b-filter="local_matches">Local-only matches <strong>${sum.localOnlyMatches}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "local_pos" ? " is-active" : ""}" data-prov83b-filter="local_pos">Local-only positions <strong>${sum.localOnlyPositions}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "source" ? " is-active" : ""}" data-prov83b-filter="source">Source conflicts <strong>${sum.sourceConflicts}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "position" ? " is-active" : ""}" data-prov83b-filter="position">Position conflicts <strong>${sum.positionConflicts}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "provenance" ? " is-active" : ""}" data-prov83b-filter="provenance">Provenance</button>
+      </div>`;
+
+    if (filter === "summary") {
+      body = `${chips}<ul class="recon82-summary-list">
+        <li>Local rev <code>${esc(String(audit.snapshots.local.revision))}</code> · ${audit.snapshots.local.matches} matches · ${audit.snapshots.local.positions} positions</li>
+        <li>Published rev <code>${esc(String(audit.snapshots.published.revision))}</code> · ${audit.snapshots.published.matches} matches · ${audit.snapshots.published.positions} positions</li>
+        <li>Local-only matches <strong>${sum.localOnlyMatches}</strong> · Local-only positions <strong>${sum.localOnlyPositions}</strong></li>
+        <li>Source conflicts <strong>${sum.sourceConflicts}</strong> · Position conflicts <strong>${sum.positionConflicts}</strong></li>
+        <li class="admin-muted">Read-only — classifications are evidence labels, not auto-repairs.</li>
+      </ul>`;
+    } else if (filter === "local_matches") {
+      const rows = (audit.localOnlyMatches || []).filter((r) => !q || JSON.stringify(r).toLowerCase().includes(q));
+      body = `${chips}<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Match</th><th>Fixture</th><th>Positions</th><th>Class</th><th>Evidence</th></tr></thead><tbody>${
+        rows
+          .map(
+            (r) => `<tr>
+          <td><code>${esc(r.id)}</code><div class="admin-muted">${esc(r.leagueId)} · ${esc(r.matchday)}</div></td>
+          <td>${esc(r.homeTeamName)} vs ${esc(r.awayTeamName)}<div class="admin-muted">${esc(r.time || "")} · ${Array.isArray(r.score) ? esc(r.score.join("–")) : ""}</div></td>
+          <td>${r.linkedPositionCount}</td>
+          <td>${esc(r.classification)}</td>
+          <td class="admin-muted">${esc((r.originEvidence || []).join(" · "))}</td>
+        </tr>`,
+          )
+          .join("") || `<tr><td colspan="5" class="admin-muted">No rows</td></tr>`
+      }</tbody></table></div>`;
+    } else if (filter === "local_pos") {
+      const rows = (audit.localOnlyPositions || [])
+        .filter((r) => !q || JSON.stringify(r).toLowerCase().includes(q))
+        .slice(0, 400);
+      body = `${chips}<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Record</th><th>Player</th><th>Match</th><th>Pos/Status/Source</th><th>Class</th></tr></thead><tbody>${
+        rows
+          .map(
+            (r) => `<tr>
+          <td><code>${esc(r.id)}</code></td>
+          <td>${esc(r.playerName || "—")}<div class="admin-muted"><code>${esc(r.playerId || "")}</code></div></td>
+          <td>${esc(r.fixture || r.matchId)}<div class="admin-muted">${esc(r.matchday || "")}</div></td>
+          <td>${esc(r.position)} / ${esc(r.status)} / ${esc(r.source)}</td>
+          <td>${esc(r.classification)}</td>
+        </tr>`,
+          )
+          .join("") || `<tr><td colspan="5" class="admin-muted">No rows</td></tr>`
+      }</tbody></table></div>${rows.length >= 400 ? `<p class="admin-muted">Showing first 400 — export JSON for full IDs.</p>` : ""}`;
+    } else if (filter === "source" || filter === "position") {
+      const list = filter === "source" ? audit.sourceConflicts : audit.positionConflicts;
+      const rows = (list || []).filter((r) => !q || JSON.stringify(r).toLowerCase().includes(q)).slice(0, 400);
+      body = `${chips}<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Player / match</th><th>Local</th><th>Published</th><th>Class</th><th>Recommendation</th></tr></thead><tbody>${
+        rows
+          .map(
+            (r) => `<tr>
+          <td>${esc(r.playerName || "—")}<div class="admin-muted"><code>${esc(r.id)}</code></div><div class="admin-muted">${esc(r.fixture)}</div></td>
+          <td>${esc(r.local?.position)} / ${esc(r.local?.status)} / ${esc(r.local?.source)}</td>
+          <td>${esc(r.published?.position)} / ${esc(r.published?.status)} / ${esc(r.published?.source)}</td>
+          <td>${esc(r.sourceConflictClass || r.positionConflictClass || "")}</td>
+          <td class="admin-muted">${esc(r.phase1Recommendation || r.positionConflictClass || "")}</td>
+        </tr>`,
+          )
+          .join("") || `<tr><td colspan="5" class="admin-muted">No rows</td></tr>`
+      }</tbody></table></div>`;
+    } else if (filter === "provenance") {
+      body = `${chips}<div class="recon82-summary-list">
+        <p><strong>Confirmed</strong></p><ul>${(audit.provenance.confirmed || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+        <p><strong>Likely</strong></p><ul>${(audit.provenance.likely || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+        <p><strong>Uncertain</strong></p><ul>${(audit.provenance.uncertain || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      </div>`;
+    }
+  }
+
+  return `
+      <section class="mw-card match-rec83-section">
+        <div class="mw-card-head">
+          <h3>Provenance &amp; conflict audit</h3>
+          <p>Phase 8.3B read-only investigation of local-only matches/positions and shared conflicts. Does not modify datasets.</p>
+        </div>
+        <div class="hist-audit-toolbar">
+          <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnProv83bLoad" ${prov83bLoading ? "disabled" : ""}>${prov83bLoading ? "Auditing…" : "Load provenance audit"}</button>
+          <input id="prov83bSearch" class="mw-input" type="search" placeholder="Search player, match, record ID…" value="${esc(prov83bSearch)}" ${audit ? "" : "disabled"} />
+          <button type="button" class="mw-btn-ghost" id="btnProv83bExport" ${audit ? "" : "disabled"}>Export audit JSON</button>
+        </div>
+        ${body}
+      </section>`;
+}
+
+function bindProvenance83b() {
+  if (activeTab !== "historyaudit") return;
+
+  $$("[data-prov83b-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      prov83bFilter = btn.getAttribute("data-prov83b-filter") || "summary";
+      renderPanel();
+    });
+  });
+
+  $("#prov83bSearch")?.addEventListener("change", (e) => {
+    prov83bSearch = e.target.value || "";
+    renderPanel();
+  });
+  $("#prov83bSearch")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      prov83bSearch = e.target.value || "";
+      renderPanel();
+    }
+  });
+
+  $("#btnProv83bLoad")?.addEventListener("click", async () => {
+    if (typeof FCDataStore.buildProvenanceAuditAgainstDataJson !== "function") {
+      return toast("Provenance audit API unavailable");
+    }
+    prov83bLoading = true;
+    prov83bError = null;
+    renderPanel();
+    try {
+      prov83bCache = await FCDataStore.buildProvenanceAuditAgainstDataJson();
+      prov83bFilter = "summary";
+      toast(
+        `Provenance audit: ${prov83bCache.reconciliationSummary.localOnlyMatches} local-only matches · ${prov83bCache.reconciliationSummary.localOnlyPositions} local-only positions`,
+      );
+    } catch (err) {
+      prov83bError = String(err?.message || err);
+      prov83bCache = null;
+      toast("Provenance audit failed");
+    } finally {
+      prov83bLoading = false;
+      renderPanel();
+    }
+  });
+
+  $("#btnProv83bExport")?.addEventListener("click", () => {
+    if (!prov83bCache) return toast("Load audit first");
+    const blob = new Blob([JSON.stringify(prov83bCache, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `phase83b-provenance-audit-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    toast("Exported provenance audit JSON");
+  });
+
+  bindSourceConflictResolution83c();
+}
+
+function panelSourceConflictResolution83c() {
+  const preview = src83cCache;
+  const filter = src83cFilter || "eligible";
+  const q = (src83cSearch || "").trim().toLowerCase();
+  const tallies = preview?.tallies;
+
+  const selectedEligible = [...src83cSelected].filter((id) =>
+    (preview?.eligible || []).some((e) => e.id === id),
+  );
+
+  let body = `<p class="admin-muted mb-0">${src83cLoading ? "Comparing local vs data.json for source-only conflicts…" : src83cError ? esc(src83cError) : "Load a fresh preview. Proposed mutation is source only: lineup → manual. No silent resolve-all."}</p>`;
+
+  if (preview) {
+    const drift = preview.requiresFreshReview
+      ? `<div class="match-rec83-warn">Baseline differs from Phase 8.3B — review before applying.<ul>${(preview.baselineComparison?.drift || [])
+          .map((d) => `<li>${esc(d)}</li>`)
+          .join("")}</ul></div>`
+      : `<p class="admin-muted mb-0">Fresh snapshot matches Phase 8.3B baseline counts.</p>`;
+
+    const rowsSource =
+      filter === "excluded"
+        ? (preview.excluded || []).filter((r) => !q || JSON.stringify(r).toLowerCase().includes(q)).slice(0, 400)
+        : (preview.eligible || []).filter((r) => !q || JSON.stringify(r).toLowerCase().includes(q)).slice(0, 400);
+
+    const table =
+      filter === "excluded"
+        ? `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Record ID</th><th>Reason</th><th>Local → Published source</th></tr></thead><tbody>${
+            rowsSource
+              .map(
+                (r) => `<tr>
+              <td><code>${esc(r.id)}</code></td>
+              <td>${esc(r.reason)}</td>
+              <td>${esc(r.localSource || "")} → ${esc(r.publishedSource || "")}</td>
+            </tr>`,
+              )
+              .join("") || `<tr><td colspan="3" class="admin-muted">No excluded rows in filter</td></tr>`
+          }</tbody></table></div>`
+        : `<div class="hist-audit-table-wrap"><table class="hist-audit-table"><thead><tr><th>Select</th><th>Player / record</th><th>Match</th><th>Team</th><th>Source</th><th>Field proof</th></tr></thead><tbody>${
+            rowsSource
+              .map((r) => {
+                const checked = src83cSelected.has(r.id) ? " checked" : "";
+                return `<tr>
+              <td><input type="checkbox" data-src83c-select="${esc(r.id)}" aria-label="Select ${esc(r.id)}"${checked} /></td>
+              <td>${esc(r.playerName || "—")}<div class="admin-muted"><code>${esc(r.id)}</code></div></td>
+              <td>${esc(r.fixture)}<div class="admin-muted">${esc(r.matchday || "")}</div></td>
+              <td>${esc(r.teamName || r.teamId)}</td>
+              <td><code>lineup</code> → <code>manual</code></td>
+              <td class="admin-muted">Only source differs (player/match/team/status/position/notes/season identical)</td>
+            </tr>`;
+              })
+              .join("") || `<tr><td colspan="6" class="admin-muted">No eligible rows</td></tr>`
+          }</tbody></table></div>`;
+
+    const backupReady = Boolean(src83cBackup?.json);
+    const canApply =
+      selectedEligible.length > 0 && backupReady && src83cBackupAck && !src83cApplying && preview;
+
+    const lastLog = src83cLastLog
+      ? `<div class="hist-audit-log"><strong>Last resolution log:</strong> ${esc(src83cLastLog.operationId)} · updated ${src83cLastLog.updatedIds?.length || 0} · skipped ${src83cLastLog.skipped?.length || 0}</div>`
+      : "";
+
+    body = `
+      <div class="recon82-meta">
+        <div><span class="admin-muted">Eligible (source-only)</span><strong>${tallies.eligible}</strong></div>
+        <div><span class="admin-muted">Excluded</span><strong>${tallies.excluded}</strong></div>
+        <div><span class="admin-muted">Position conflicts excluded</span><strong>${tallies.positionConflictsExcluded || 0}</strong></div>
+        <div><span class="admin-muted">Source+business excluded</span><strong>${tallies.sourcePlusBusinessExcluded || 0}</strong></div>
+        <div><span class="admin-muted">Selected</span><strong id="src83cSelectedCount">${selectedEligible.length}</strong></div>
+        <div><span class="admin-muted">Local-only positions kept</span><strong>${tallies.localOnlyPositionsPreserved}</strong></div>
+      </div>
+      ${drift}
+      <p class="mw-field-note">Proposed action changes <strong>only</strong> <code>source</code>: <code>lineup</code> → <code>manual</code>. No other fields (including <code>updatedAt</code>) are modified.</p>
+      <div class="recon82-chips">
+        <button type="button" class="hist-audit-chip${filter === "eligible" ? " is-active" : ""}" data-src83c-filter="eligible">Eligible <strong>${tallies.eligible}</strong></button>
+        <button type="button" class="hist-audit-chip${filter === "excluded" ? " is-active" : ""}" data-src83c-filter="excluded">Excluded <strong>${tallies.excluded}</strong></button>
+      </div>
+      ${table}
+      <div class="hist-audit-repair match-rec83-actions">
+        <button type="button" class="mw-btn-ghost" id="btnSrc83cSelectEligible">Select all eligible</button>
+        <button type="button" class="mw-btn-ghost" id="btnSrc83cClear">Clear selection</button>
+        <button type="button" class="mw-btn-ghost" id="btnSrc83cExport">Export preview JSON</button>
+        <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSrc83cBackup" ${selectedEligible.length ? "" : "disabled"}>1. Download exact local backup</button>
+        <label class="hist-audit-ack"><input type="checkbox" id="src83cBackupAck"${src83cBackupAck ? " checked" : ""}${backupReady ? "" : " disabled"} /> I downloaded / saved the backup</label>
+        <button type="button" class="mw-btn-danger" id="btnSrc83cApply" ${canApply ? "" : "disabled"}>${src83cApplying ? "Applying…" : "2. Apply source→manual on selected"}</button>
+      </div>
+      <p class="mw-field-note admin-muted mb-0">Excluded records are never in Select all. Rollback: Overview → Import JSON using the exact pre-apply backup. Phase 8.3C implementation does not auto-run live apply.</p>
+      ${lastLog}`;
+  }
+
+  return `
+      <section class="mw-card match-rec83-section">
+        <div class="mw-card-head">
+          <h3>Source Conflict Resolution</h3>
+          <p>Phase 8.3C controlled resolution for <strong>source-only</strong> conflicts (local <code>lineup</code> vs published <code>manual</code>) when all business fields match. Does not resolve position conflicts or local-only records.</p>
+        </div>
+        <div class="hist-audit-toolbar">
+          <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSrc83cLoad" ${src83cLoading ? "disabled" : ""}>${src83cLoading ? "Loading…" : "Load / refresh source conflict preview"}</button>
+          <input id="src83cSearch" class="mw-input" type="search" placeholder="Search player, match, record ID…" value="${esc(src83cSearch)}" ${preview ? "" : "disabled"} />
+        </div>
+        ${body}
+      </section>`;
+}
+
+function bindSourceConflictResolution83c() {
+  if (activeTab !== "historyaudit") return;
+
+  const syncApply = () => {
+    const selectedEligible = [...src83cSelected].filter((id) =>
+      (src83cCache?.eligible || []).some((e) => e.id === id),
+    );
+    const el = $("#src83cSelectedCount");
+    if (el) el.textContent = String(selectedEligible.length);
+    const backupBtn = $("#btnSrc83cBackup");
+    const applyBtn = $("#btnSrc83cApply");
+    const ack = $("#src83cBackupAck");
+    if (backupBtn) backupBtn.disabled = selectedEligible.length === 0;
+    if (ack) ack.disabled = !src83cBackup?.json;
+    if (applyBtn) {
+      applyBtn.disabled = !(
+        selectedEligible.length > 0 &&
+        src83cBackup?.json &&
+        src83cBackupAck &&
+        !src83cApplying
+      );
+    }
+  };
+
+  $$("[data-src83c-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      src83cFilter = btn.getAttribute("data-src83c-filter") || "eligible";
+      renderPanel();
+    });
+  });
+
+  $("#src83cSearch")?.addEventListener("change", (e) => {
+    src83cSearch = e.target.value || "";
+    renderPanel();
+  });
+  $("#src83cSearch")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      src83cSearch = e.target.value || "";
+      renderPanel();
+    }
+  });
+
+  $("#btnSrc83cLoad")?.addEventListener("click", async () => {
+    if (typeof FCDataStore.buildSourceConflictResolutionPreviewAgainstDataJson !== "function") {
+      return toast("Source conflict API unavailable");
+    }
+    src83cLoading = true;
+    src83cError = null;
+    renderPanel();
+    try {
+      src83cCache = await FCDataStore.buildSourceConflictResolutionPreviewAgainstDataJson({
+        localSourceName: location.origin.includes(":8080")
+          ? "fc_data_v1 @ :8080"
+          : `fc_data_v1 @ ${location.host}`,
+      });
+      src83cSelected = new Set();
+      src83cBackup = null;
+      src83cBackupAck = false;
+      src83cFilter = "eligible";
+      toast(
+        src83cCache.requiresFreshReview
+          ? "Source conflict preview loaded — baseline drift detected"
+          : `Eligible source-only conflicts: ${src83cCache.tallies.eligible}`,
+      );
+    } catch (err) {
+      src83cError = String(err?.message || err);
+      src83cCache = null;
+      toast("Source conflict preview failed");
+    } finally {
+      src83cLoading = false;
+      renderPanel();
+    }
+  });
+
+  $$("[data-src83c-select]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const id = el.getAttribute("data-src83c-select");
+      if (!id) return;
+      if (!(src83cCache?.eligible || []).some((e) => e.id === id)) {
+        el.checked = false;
+        return toast("Only eligible source-only rows can be selected");
+      }
+      if (el.checked) src83cSelected.add(id);
+      else src83cSelected.delete(id);
+      src83cBackupAck = false;
+      const ack = $("#src83cBackupAck");
+      if (ack) ack.checked = false;
+      syncApply();
+    });
+  });
+
+  $("#btnSrc83cSelectEligible")?.addEventListener("click", () => {
+    src83cSelected = new Set((src83cCache?.eligible || []).map((e) => e.id));
+    src83cBackupAck = false;
+    renderPanel();
+  });
+
+  $("#btnSrc83cClear")?.addEventListener("click", () => {
+    src83cSelected = new Set();
+    src83cBackupAck = false;
+    renderPanel();
+  });
+
+  $("#btnSrc83cExport")?.addEventListener("click", () => {
+    if (!src83cCache) return toast("Load preview first");
+    const blob = new Blob([JSON.stringify(src83cCache, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `phase83c-source-conflict-preview-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    toast("Exported source conflict preview JSON");
+  });
+
+  $("#src83cBackupAck")?.addEventListener("change", (e) => {
+    src83cBackupAck = Boolean(e.target.checked);
+    syncApply();
+  });
+
+  $("#btnSrc83cBackup")?.addEventListener("click", () => {
+    if (typeof FCDataStore.exportExactLocalBackupForRecovery !== "function") {
+      return toast("Backup API unavailable");
+    }
+    try {
+      const pack = FCDataStore.exportExactLocalBackupForRecovery({
+        kind: "fc_data_v1-source-conflict-backup",
+        filename: `fc_data_v1-source-conflict-backup-${new Date().toISOString().replace(/[:.]/g, "-")}.json`,
+      });
+      src83cBackup = pack;
+      src83cBackupAck = false;
+      const blob = new Blob([pack.json], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = pack.filename;
+      a.click();
+      toast(`Backup downloaded (checksum ${pack.checksum}) — tick acknowledgement to continue`);
+      renderPanel();
+    } catch (err) {
+      toast(String(err?.message || err));
+    }
+  });
+
+  $("#btnSrc83cApply")?.addEventListener("click", async () => {
+    const preview = src83cCache;
+    if (!preview) return toast("Load preview first");
+    const selected = [...src83cSelected].filter((id) =>
+      (preview.eligible || []).some((e) => e.id === id),
+    );
+    if (!selected.length) return toast("Select eligible rows first");
+    if (!src83cBackup?.json || !src83cBackupAck) {
+      return alert("Download an exact local backup and tick the acknowledgement before applying.");
+    }
+    const list = selected.map((id) => `• ${id}`).join("\n");
+    if (
+      !confirm(
+        `Apply source lineup → manual on ${selected.length} selected record${selected.length === 1 ? "" : "s"}?\n\n` +
+          `Only the source field will change. Business fields and updatedAt stay unchanged.\n` +
+          `Local-only positions/matches and position conflicts are not included.\n\nSelected IDs:\n${list.slice(0, 4000)}`,
+      )
+    ) {
+      return;
+    }
+    src83cApplying = true;
+    renderPanel();
+    try {
+      const result = await FCDataStore.applySelectedSourceConflictResolutions({
+        selectedIds: selected,
+        backupAck: true,
+        confirmed: true,
+        previewFingerprint: preview.previewFingerprint,
+        datasetFingerprintAtPreview: preview.snapshots?.local?.fingerprint || null,
+        backupMeta: {
+          filename: src83cBackup.filename,
+          checksum: src83cBackup.checksum,
+          revisionPreserved: true,
+        },
+      });
+      if (!result.ok) {
+        alert(
+          `Source resolution aborted: ${result.error || "unknown"}\n${result.message || ""}\n` +
+            (result.skipped?.length
+              ? `Skipped: ${result.skipped.map((s) => `${s.id} (${s.reason})`).join("; ")}`
+              : ""),
+        );
+        if (result.error === "stale_snapshot" || result.error === "stale_preview") {
+          src83cCache = null;
+          src83cSelected = new Set();
+          src83cBackup = null;
+          src83cBackupAck = false;
+        }
+        return;
+      }
+      src83cLastLog = result.log;
+      if (result.log) {
+        const blob = new Blob([JSON.stringify(result.log, null, 2)], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `phase83c-source-resolution-log-${result.operationId}.json`;
+        a.click();
+      }
+      syncToAppArrays();
+      src83cSelected = new Set();
+      src83cBackupAck = false;
+      src83cCache = null;
+      toast(
+        `Updated ${result.updated.length} source field${result.updated.length === 1 ? "" : "s"} · verification ${result.verification?.ok ? "OK" : "FAILED"}`,
+      );
+    } catch (err) {
+      alert(String(err?.message || err));
+    } finally {
+      src83cApplying = false;
+      renderPanel();
+    }
+  });
+
+  syncApply();
+}
+
+function bindHistoryAudit() {
+  if (activeTab !== "historyaudit") return;
+
+  const syncSelectedCount = () => {
+    const el = $("#histAuditSelectedCount");
+    const pack = histAuditCache || refreshHistAuditCache();
+    const n = [...histAuditSelected].filter((id) =>
+      (pack.proposals || []).some((p) => p.id === id && p.proposed && !p.requiresManual),
+    ).length;
+    if (el) el.textContent = String(n);
+    const backupBtn = $("#btnHistAuditBackup");
+    const applyBtn = $("#btnHistAuditApply");
+    const ack = $("#histAuditBackupAck");
+    if (backupBtn) backupBtn.disabled = n === 0;
+    if (ack) ack.disabled = !histAuditLastBackup;
+    if (applyBtn) applyBtn.disabled = !(n > 0 && histAuditBackupAck);
+  };
+
+  $$("[data-hist-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      histAuditFilter = btn.getAttribute("data-hist-filter") || "all";
+      renderPanel();
+    });
+  });
+
+  $("#histAuditSearch")?.addEventListener("change", (e) => {
+    histAuditSearch = e.target.value || "";
+    renderPanel();
+  });
+  $("#histAuditSearch")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      histAuditSearch = e.target.value || "";
+      renderPanel();
+    }
+  });
+
+  $("#btnHistAuditRefresh")?.addEventListener("click", () => {
+    histAuditCache = null;
+    renderPanel();
+    toast("Audit refreshed");
+  });
+
+  $("#btnHistAuditExportIssues")?.addEventListener("click", () => {
+    const pack = refreshHistAuditCache();
+    const blob = new Blob([JSON.stringify(pack, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `position-history-audit-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    toast("Exported audit + proposals JSON");
+  });
+
+  $$("[data-hist-select]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const id = el.getAttribute("data-hist-select");
+      if (!id) return;
+      if (el.checked) histAuditSelected.add(id);
+      else histAuditSelected.delete(id);
+      histAuditBackupAck = false;
+      const ack = $("#histAuditBackupAck");
+      if (ack) ack.checked = false;
+      syncSelectedCount();
+    });
+  });
+
+  $("#btnHistAuditSelectApplyable")?.addEventListener("click", () => {
+    const pack = refreshHistAuditCache();
+    histAuditSelected = new Set(
+      (pack.proposals || []).filter((p) => p.proposed && !p.requiresManual).map((p) => p.id),
+    );
+    histAuditBackupAck = false;
+    renderPanel();
+  });
+
+  $("#btnHistAuditClearSelect")?.addEventListener("click", () => {
+    histAuditSelected = new Set();
+    histAuditBackupAck = false;
+    renderPanel();
+  });
+
+  $("#histAuditBackupAck")?.addEventListener("change", (e) => {
+    histAuditBackupAck = Boolean(e.target.checked);
+    syncSelectedCount();
+  });
+
+  $("#btnHistAuditBackup")?.addEventListener("click", () => {
+    const pack = refreshHistAuditCache();
+    const selected = (pack.proposals || []).filter((p) => histAuditSelected.has(p.id) && p.proposed && !p.requiresManual);
+    if (!selected.length) return toast("Select applyable proposals first");
+    const records = selected.map((p) => p.original).filter(Boolean);
+    const json =
+      typeof FCDataStore.exportPlayerMatchPositionsBackup === "function"
+        ? FCDataStore.exportPlayerMatchPositionsBackup(records, { proposalIds: selected.map((p) => p.id) })
+        : JSON.stringify({ records }, null, 2);
+    histAuditLastBackup = { createdAt: new Date().toISOString(), records, json };
+    histAuditBackupAck = false;
+    const blob = new Blob([json], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `playerMatchPositions-repair-backup-${Date.now()}.json`;
+    a.click();
+    toast(`Backup exported (${records.length} record${records.length === 1 ? "" : "s"}) — tick the acknowledgement to enable Apply`);
+    renderPanel();
+  });
+
+  $("#btnHistAuditApply")?.addEventListener("click", () => {
+    const pack = refreshHistAuditCache();
+    const selected = (pack.proposals || []).filter((p) => histAuditSelected.has(p.id) && p.proposed && !p.requiresManual);
+    if (!selected.length) return toast("Nothing selected");
+    if (!histAuditBackupAck || !histAuditLastBackup) {
+      return alert("Export a backup and tick the acknowledgement before applying repairs.");
+    }
+    const lines = selected
+      .map((p) => `• ${p.action} ${p.recordId}: ${JSON.stringify(p.original)} → ${JSON.stringify(p.proposed)}`)
+      .join("\n");
+    if (
+      !confirm(
+        `Apply ${selected.length} selected repair${selected.length === 1 ? "" : "s"}?\n\n` +
+          `Only these rows will change. Unselected records stay intact.\n\n${lines.slice(0, 3500)}`,
+      )
+    ) {
+      return;
+    }
+    const result = FCDataStore.applyPlayerMatchPositionRepairs(selected, {
+      backupAck: true,
+      requireBackup: true,
+    });
+    if (!result.ok) return alert(result.error || "Repair failed");
+    histAuditLastApplyLog = {
+      at: new Date().toISOString(),
+      applied: result.applied?.length || 0,
+      skipped: result.skipped?.length || 0,
+      details: result.applied,
+    };
+    if (result.backup?.json) {
+      histAuditLastBackup = {
+        createdAt: result.backup.createdAt || new Date().toISOString(),
+        records: result.backup.records || [],
+        json: result.backup.json,
+      };
+    }
+    histAuditSelected = new Set();
+    histAuditBackupAck = false;
+    histAuditCache = null;
+    syncToAppArrays();
+    toast(`Applied ${result.applied.length} repair${result.applied.length === 1 ? "" : "s"} · ${result.skipped.length} skipped`);
+    renderPanel();
+  });
+
+  syncSelectedCount();
+  bindDatasetReconciliation();
+}
+
 function panelSettings() {
   return `
     <section class="admin-card">
@@ -12479,6 +14826,7 @@ function renderPanel() {
     matchlog: panelMatchLog,
     scorers: panelScorers,
     transfers: panelTransfers,
+    historyaudit: panelHistoryAudit,
     settings: panelSettings,
   };
 
@@ -12491,7 +14839,10 @@ function renderPanel() {
     mwEditorDraft = null;
     mwEditorDraftStaged = false;
   }
-  if (activeTab !== "squaddepth") squadDepthDraft = null;
+  if (activeTab !== "squaddepth") {
+    squadDepthDraft = null;
+    squadDepthPosPreview = null;
+  }
   main.innerHTML = map[activeTab]?.() ?? "";
   mwEditorDraft = null;
   mwEditorDraftStaged = false;
@@ -12505,10 +14856,22 @@ function bindLeagueSelect() {
   if (!sel) return;
   sel.value = leagueFilter;
   sel.addEventListener("change", () => {
+    if (!confirmLeaveMatchPosWorkspace()) {
+      sel.value = leagueFilter;
+      return;
+    }
+    if (matchPosWorkspaceDirty()) {
+      playerMatchPosDirty = false;
+      clubMatchPosDirty = false;
+    }
+    clearPhase9dContext();
     leagueFilter = sel.value;
     playerTeamFilter = "";
     playerTransferPickId = "";
     playerSearchQuery = "";
+    playersOverviewClubFilter = "";
+    playersPosFilter = "all";
+    playersIgGapOnly = false;
     matchLogTeamFilter = "";
     matchLogWeek = 0;
     clearTmSyncState();
@@ -12533,7 +14896,13 @@ function bindPanelHandlers() {
     btn.addEventListener("click", () => {
       const next = btn.getAttribute("data-overview-tab");
       if (!confirmLeaveLeagueForm()) return;
+      if (!confirmLeaveMatchPosWorkspace()) return;
       leagueFormDirty = false;
+      if (matchPosWorkspaceDirty()) {
+        playerMatchPosDirty = false;
+        clubMatchPosDirty = false;
+      }
+      if (next !== "players" && next !== "league") clearPhase9dContext();
       activeTab = next;
       renderNav();
       renderPanel();
@@ -12553,21 +14922,28 @@ function bindPanelHandlers() {
   }
 
   $("#btnExport")?.addEventListener("click", () => {
-    const json = FCDataStore.exportJson();
-    const blob = new Blob([json], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "data.json";
-    a.click();
-    pushExportLog("download");
-    toast("Saved as data.json — commit this file for GitHub");
-    const logWrap = $(".overview-export-log");
-    if (logWrap) logWrap.outerHTML = renderExportLogHtml();
+    try {
+      const json = FCDataStore.exportJson();
+      JSON.parse(json);
+      const blob = new Blob([json], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "data.json";
+      a.click();
+      pushExportLog("download");
+      toast("Saved as data.json — commit this file for GitHub (publish intentionally)");
+      const logWrap = $(".overview-export-log");
+      if (logWrap) logWrap.outerHTML = renderExportLogHtml();
+    } catch (e) {
+      alert(`Export failed: ${e.message || e}`);
+    }
   });
 
   $("#btnExportCopy")?.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(FCDataStore.exportJson());
+      const json = FCDataStore.exportJson();
+      JSON.parse(json);
+      await navigator.clipboard.writeText(json);
       pushExportLog("copy");
       toast("Copied — paste into data.json in the project folder");
       const logWrap = $(".overview-export-log");
@@ -12577,21 +14953,105 @@ function bindPanelHandlers() {
     }
   });
 
+  $("#btnOverviewBackup")?.addEventListener("click", () => {
+    try {
+      if (typeof FCDataStore.exportBackupJson !== "function") {
+        return toast("Backup helper unavailable — use Download data.json");
+      }
+      const { json, preview } = FCDataStore.exportBackupJson();
+      const blob = new Blob([json], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `fc_data_v1-backup-${Date.now()}.json`;
+      a.click();
+      pushExportLog("download");
+      toast(
+        `Verified backup downloaded · ${preview?.playerMatchPositions ?? "?"} positions · ${preview?.players ?? "?"} players`,
+      );
+    } catch (e) {
+      alert(`Backup failed (file not claimed successful): ${e.message || e}`);
+    }
+  });
+
+  $("#btnOverviewSyncCheck")?.addEventListener("click", async () => {
+    if (typeof FCDataStore.buildPublishSyncStatus !== "function") {
+      return toast("Sync status helper unavailable");
+    }
+    overviewSyncStatusLoading = true;
+    renderPanel();
+    try {
+      overviewSyncStatus = await FCDataStore.buildPublishSyncStatus();
+      toast(`Sync check · ${overviewSyncStatus.verdict || "unknown"}`);
+    } catch (e) {
+      overviewSyncStatus = {
+        verdict: "unknown",
+        messages: [String(e?.message || e)],
+        local: {},
+        dataJson: { available: false, error: String(e?.message || e) },
+        firebase: { available: false, error: "not checked" },
+      };
+      alert(`Sync check failed: ${e.message || e}`);
+    } finally {
+      overviewSyncStatusLoading = false;
+      renderPanel();
+    }
+  });
+
   $("#btnImport")?.addEventListener("click", () => {
+    overviewImportPreview = null;
     const card = $("#importCard");
     card?.classList.remove("admin-hidden");
     card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     $("#importText")?.focus();
+    const conf = $("#btnImportConfirm");
+    if (conf) conf.disabled = true;
   });
-  $("#btnImportCancel")?.addEventListener("click", () => $("#importCard")?.classList.add("admin-hidden"));
+  $("#btnImportCancel")?.addEventListener("click", () => {
+    overviewImportPreview = null;
+    $("#importCard")?.classList.add("admin-hidden");
+  });
+  $("#btnImportValidate")?.addEventListener("click", () => {
+    try {
+      const text = $("#importText")?.value ?? "";
+      const result = FCDataStore.importJson(text, { previewOnly: true });
+      overviewImportPreview = result.preview;
+      const el = $("#importPreview");
+      if (el && result.preview) {
+        el.textContent = `Validated · rev ${result.preview.dataRevision} · players ${result.preview.players} · matches ${result.preview.matches} · positions ${result.preview.playerMatchPositions}${result.preview.exportedAt ? ` · exported ${result.preview.exportedAt}` : ""}`;
+      }
+      const conf = $("#btnImportConfirm");
+      if (conf) conf.disabled = false;
+      toast("Backup structure OK — review totals, then Apply");
+    } catch (e) {
+      overviewImportPreview = null;
+      const conf = $("#btnImportConfirm");
+      if (conf) conf.disabled = true;
+      alert(`Validation failed: ${e.message || e}`);
+    }
+  });
   $("#btnImportConfirm")?.addEventListener("click", () => {
     try {
-      FCDataStore.importJson($("#importText").value);
+      const text = $("#importText")?.value ?? "";
+      if (!overviewImportPreview) {
+        return alert("Validate the backup first.");
+      }
+      const p = overviewImportPreview;
+      if (
+        !confirm(
+          `Replace the current local dataset?\n\nIncoming: players ${p.players}, matches ${p.matches}, positions ${p.playerMatchPositions}, rev ${p.dataRevision}\n\nCurrent local data will be overwritten in this browser after confirmation.`,
+        )
+      ) {
+        return;
+      }
+      const result = FCDataStore.importJson(text, { confirmed: true, requireConfirm: true });
+      if (!result.ok) return alert(result.error || "Import blocked");
+      overviewImportPreview = null;
+      overviewSyncStatus = null;
       syncToAppArrays();
       toast("Import applied — reload main site");
       renderPanel();
     } catch (e) {
-      alert("Invalid JSON: " + e.message);
+      alert("Import failed: " + e.message);
     }
   });
 
@@ -12641,11 +15101,23 @@ function bindPanelHandlers() {
       return toast("Configure firebase-config.js first");
     }
     if (!FCFirebase.isSignedIn()) return toast("Sign in to Firebase first");
+    const local = state();
+    const syncHint = overviewSyncStatus
+      ? `Last sync verdict: ${overviewSyncStatus.verdict}\n${(overviewSyncStatus.messages || []).join("\n")}\n\n`
+      : "Tip: run Check sync status first if you have not compared sources recently.\n\n";
+    if (
+      !confirm(
+        `${syncHint}Publish CURRENT local data to Firebase?\n\nLocal rev ${local.dataRevision} · ${(local.playerMatchPositions || []).length} positions · ${(local.players || []).length} players\n\nThis overwrites the live Firebase published docs. It does not update repo data.json.`,
+      )
+    ) {
+      return;
+    }
     const btn = $("#btnPublishFirebase");
     if (btn) btn.disabled = true;
     try {
       const payload = JSON.parse(FCDataStore.exportJson());
       await FCFirebase.publishState(payload);
+      overviewSyncStatus = null;
       toast("Published to Firebase — live site will pick up on refresh");
       renderPanel();
     } catch (err) {
@@ -12702,6 +15174,7 @@ function bindPanelHandlers() {
   bindMatchLog();
   bindScorers();
   bindTransfers();
+  bindHistoryAudit();
 
   $("#btnChangePin")?.addEventListener("click", () => {
     const p = $("#newPin").value;
@@ -13291,6 +15764,7 @@ function openMwReviewItem(queueId) {
   const item = findMwReviewItem(queueId);
   if (!item) return;
   mwReviewQueueId = item.queueId;
+  mwCreatingFixture = item.mode === "create";
   matchEditId = item.mode === "update" ? item.existingId || item.draft?.id || "" : "";
   stageMwEditorDraft(cloneMwReviewValue(item.draft));
   renderPanel();
@@ -13336,8 +15810,8 @@ function compileMatchRecordFromParts({
   const mw = meta.matchweek ?? 36;
   const isWc = typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter);
   const rosterAdded = applyRosterAdds ? applyLineupRosterAdds(home, away) : 0;
-  const nextLineups = lineups || { home: [], away: [] };
-  const hasLineup = (nextLineups.home ?? []).length > 0 || (nextLineups.away ?? []).length > 0;
+  const nextLineups = resolveLineupsForSave(lineups || { home: [], away: [] }, prev);
+  const hasLineup = namedLineupCount(nextLineups.home) > 0 || namedLineupCount(nextLineups.away) > 0;
   const goalEvents = normalizeGoalEventsForSave(goalEventsRaw ?? [], home, away, hasLineup ? nextLineups : prev?.lineups);
   const scorePair = Array.isArray(score) ? [Number(score[0]) || 0, Number(score[1]) || 0] : [0, 0];
   let status = String(statusPick ?? "").trim().toUpperCase() || "NS";
@@ -13374,8 +15848,11 @@ function compileMatchRecordFromParts({
     goalEvents,
     possession: prev?.possession ?? [],
     momentum: prev?.momentum ?? 0.5,
-    formation: ["—", "—"],
-    lineups: { home: [], away: [] },
+    formation: resolveFormationForSave(formation, prev),
+    lineups: {
+      home: Array.isArray(nextLineups.home) ? nextLineups.home : [],
+      away: Array.isArray(nextLineups.away) ? nextLineups.away : [],
+    },
     formationVerification: stampFormationVerification(formationVerification, prev?.formationVerification),
     tacticalFormations: tacticalFormations || prev?.tacticalFormations,
     entryReview: entryReview || prev?.entryReview,
@@ -13464,21 +15941,99 @@ function compileMatchRecordFromDraft(item) {
   });
 }
 
+function formationValueIsSet(value) {
+  const s = String(value ?? "").trim();
+  return Boolean(s && s !== "—" && s !== "-");
+}
+
+/** Keep historical XI when the editor submits empty slots (results-first saves). */
+function resolveLineupsForSave(incoming, prev) {
+  const nextHome = Array.isArray(incoming?.home) ? incoming.home : [];
+  const nextAway = Array.isArray(incoming?.away) ? incoming.away : [];
+  const prevHome = Array.isArray(prev?.lineups?.home) ? prev.lineups.home : [];
+  const prevAway = Array.isArray(prev?.lineups?.away) ? prev.lineups.away : [];
+  return {
+    home: namedLineupCount(nextHome) > 0 ? nextHome : namedLineupCount(prevHome) > 0 ? prevHome : nextHome,
+    away: namedLineupCount(nextAway) > 0 ? nextAway : namedLineupCount(prevAway) > 0 ? prevAway : nextAway,
+  };
+}
+
+/** Keep historical formation when the editor submits blank / em dash values. */
+function resolveFormationForSave(formation, prev) {
+  const nextH = Array.isArray(formation) ? String(formation[0] ?? "").trim() : "";
+  const nextA = Array.isArray(formation) ? String(formation[1] ?? "").trim() : "";
+  const prevH = Array.isArray(prev?.formation) ? String(prev.formation[0] ?? "").trim() : "";
+  const prevA = Array.isArray(prev?.formation) ? String(prev.formation[1] ?? "").trim() : "";
+  return [
+    formationValueIsSet(nextH) ? nextH : formationValueIsSet(prevH) ? prevH : "—",
+    formationValueIsSet(nextA) ? nextA : formationValueIsSet(prevA) ? prevA : "—",
+  ];
+}
+
+/**
+ * Upsert played match positions from named XI slots only.
+ * Empty optional XI → clear leftover lineup seeds for that side (manual rows kept).
+ */
+function seedMatchPositionsFromSavedLineups(match) {
+  if (!match?.id || typeof FCDataStore.upsertPlayerMatchPositions !== "function") return 0;
+  const sides = [
+    [match.homeTeamId, match.lineups?.home],
+    [match.awayTeamId, match.lineups?.away],
+  ];
+  let cleared = 0;
+  let written = 0;
+  const seen = new Set();
+  for (const [teamId, slots] of sides) {
+    if (!teamId) continue;
+    const named = namedLineupCount(slots);
+    if (named <= 0) {
+      if (typeof FCDataStore.clearLineupSeededPositionsForMatch === "function") {
+        cleared += FCDataStore.clearLineupSeededPositionsForMatch(match.id, { teamId });
+      }
+      continue;
+    }
+    const writes = [];
+    for (const slot of slots || []) {
+      const tag = String(slot?.tag ?? "").trim().toUpperCase();
+      if (!tag || !String(slot?.name ?? "").trim()) continue;
+      const player = findRosterPlayerForLineupSlot(teamId, slot);
+      if (!player?.id || seen.has(player.id)) continue;
+      seen.add(player.id);
+      writes.push({
+        playerId: player.id,
+        matchId: match.id,
+        season: String(match.leagueId ?? ""),
+        teamId,
+        position: tag,
+        status: "played",
+        notes: "",
+        source: "lineup",
+      });
+    }
+    if (writes.length) written += FCDataStore.upsertPlayerMatchPositions(writes);
+  }
+  return written || (cleared ? -cleared : 0);
+}
+
 function saveCurrentMwMatch() {
   const compiled = compileMatchRecordFromDom();
   if (compiled.error) return alert(compiled.error);
   FCDataStore.upsertMatch(compiled.saved);
+  const posN = seedMatchPositionsFromSavedLineups(compiled.saved);
   const queueId = currentMwReviewItem()?.queueId || "";
   if (queueId) dropMwReviewItem(queueId);
   matchEditId = compiled.saved.id;
   mwReviewQueueId = "";
+  mwCreatingFixture = false;
   stageMwEditorDraft(compiled.saved);
   syncToAppArrays();
-  toast(
-    compiled.rosterAdded
-      ? `Match saved · ${compiled.rosterAdded} player${compiled.rosterAdded === 1 ? "" : "s"} added to roster`
-      : "Match saved",
-  );
+  const parts = [];
+  if (compiled.rosterAdded) {
+    parts.push(`${compiled.rosterAdded} player${compiled.rosterAdded === 1 ? "" : "s"} added to roster`);
+  }
+  if (posN > 0) parts.push(`${posN} match position${posN === 1 ? "" : "s"} seeded`);
+  if (posN < 0) parts.push(`${-posN} stale lineup position${-posN === 1 ? "" : "s"} cleared`);
+  toast(parts.length ? `Match saved · ${parts.join(" · ")}` : "Match saved");
   renderPanel();
 }
 
@@ -13499,6 +16054,7 @@ function saveAllReviewedMwMatches() {
       continue;
     }
     FCDataStore.upsertMatch(compiled.saved);
+    seedMatchPositionsFromSavedLineups(compiled.saved);
     dropMwReviewItem(item.queueId);
     savedN += 1;
     lastSaved = compiled.saved;
@@ -13506,6 +16062,7 @@ function saveAllReviewedMwMatches() {
   if (!savedN) return;
   if (lastSaved) {
     matchEditId = lastSaved.id;
+    mwCreatingFixture = false;
     stageMwEditorDraft(lastSaved);
   }
   syncToAppArrays();
@@ -13513,18 +16070,36 @@ function saveAllReviewedMwMatches() {
   renderPanel();
 }
 
-function mwReviewChangeTagsHtml(changes) {
-  const tags = (changes ?? []).filter(Boolean);
+function mwReviewChangeTagsHtml(changes, opts = {}) {
+  let tags = (changes ?? []).filter(Boolean);
+  if (opts.local || opts.tm) {
+    tags = p9a()?.expandMatchdayChangeTags?.(tags, opts.local, opts.tm) || tags;
+  }
   if (!tags.length) return "";
   const label = (c) => {
     if (c === "sofaScoreEventId") return "SS id";
     if (c === "ss-error") return "SS error";
     if (c === "lineups") return "XI";
-    if (c === "goals") return "goals+assists";
+    if (c === "goals") return "goals";
+    if (c === "goalscorers") return "goalscorers";
+    if (c === "assists") return "assists";
+    if (c === "score") return "score";
+    if (c === "status") return "status";
+    if (c === "time") return "time";
+    if (c === "fixture" || c === "new") return "new fixture";
     return c;
   };
+  const tone = (c) => {
+    if (c === "ss-error") return "danger";
+    if (c === "new" || c === "fixture") return "new";
+    if (c === "score" || c === "status") return "score";
+    if (c === "goalscorers" || c === "goals") return "goals";
+    if (c === "assists") return "assists";
+    if (c === "time") return "time";
+    return "goals";
+  };
   return `<span class="mw-review-queue__tags">${tags
-    .map((c) => `<span class="mw-pill mw-pill--${c === "ss-error" ? "danger" : "goals"}">${esc(label(c))}</span>`)
+    .map((c) => `<span class="mw-pill mw-pill--${tone(c)} mw-change-tag">${esc(label(c))}</span>`)
     .join("")}</span>`;
 }
 
@@ -13544,11 +16119,15 @@ function mwReviewQueueHtml() {
       const active = mwReviewQueueId === row.queueId ? " is-active" : "";
       const goalsN = (d.goalEvents ?? []).filter((g) => String(g?.scorer ?? "").trim()).length;
       const xiN = namedLineupCount(d.lineups?.home) + namedLineupCount(d.lineups?.away);
-      return `<li class="mw-review-queue__item${active}">
+      const changeTags = mwReviewChangeTagsHtml(row.changes, {
+        local: row.localSnapshot,
+        tm: row.draft,
+      });
+      return `<li class="mw-review-queue__item${active}${row.mode === "update" ? " is-update" : " is-new"}">
         <div class="mw-review-queue__copy">
           <strong>${esc(home)} vs ${esc(away)}</strong>
           <span class="mw-review-queue__meta">${esc(mwLabel)} · ${esc(score)} · ${esc(modeLabel)} · ${esc(revLabel)}${goalsN ? ` · ${goalsN} goals` : ""}${xiN ? ` · XI ${xiN}` : ""}</span>
-          ${mwReviewChangeTagsHtml(row.changes)}
+          ${changeTags}
         </div>
         <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-mw-review-open="${esc(row.queueId)}">Open</button>
       </li>`;
@@ -13826,11 +16405,14 @@ async function fetchGameweekHybrid() {
 
   if (
     !confirm(
-      `Fetch MW ${matchweek}?\n\nTransfermarkt: fixtures + scores\nSofaScore: goals and assists only\n\nStarting XIs are not fetched. Queued for review — nothing saved until Save Match / Save All Reviewed.`,
+      `Fetch MW ${matchweek}?\n\nTransfermarkt: fixtures + scores\nSofaScore: goals and assists\n\nStarting XIs are optional and not fetched by default.\nQueued for review — nothing saved until Save Match / Save All Reviewed.`,
     )
   ) {
     return;
   }
+  const wantSsLineups = confirm(
+    `Also fetch SofaScore starting XIs for MW ${matchweek}?\n\nChoose Cancel for results-only (recommended).\nOK = include optional XIs in the review queue.`,
+  );
 
   const btn = $("#btnFetchGameweek");
   const compareBtn = $("#btnTmMatchdayRefresh");
@@ -13852,6 +16434,7 @@ async function fetchGameweekHybrid() {
   let ssIds = 0;
   let ssEnriched = 0;
   let ssGoals = 0;
+  let ssLineups = 0;
   let ssFailed = 0;
 
   try {
@@ -13948,14 +16531,29 @@ async function fetchGameweekHybrid() {
       );
     }
 
-    setBusy(true, "Fetching goals…");
+    let applyLineups = Boolean(wantSsLineups);
+    if (applyLineups) {
+      const localsWithXi = mapped.filter((f) => {
+        const local = state().matches.find((m) => m.id === f.matchId) || f.base;
+        return typeof localHasNamedLineup === "function"
+          ? localHasNamedLineup(local)
+          : namedLineupCount(local?.lineups?.home) + namedLineupCount(local?.lineups?.away) > 0;
+      });
+      if (localsWithXi.length) {
+        applyLineups = confirm(
+          `${localsWithXi.length} match${localsWithXi.length === 1 ? "" : "es"} already have a starting XI saved. Replace XIs with SofaScore for this week?`,
+        );
+      }
+    }
+
+    setBusy(true, applyLineups ? "Fetching XI…" : "Fetching goals…");
     setMatchweekTmSyncStatusText(
-      `TM ${result.tmFixtures?.length ?? 0} fixtures · SS ${ssIds} ids · fetching goals and assists…`,
+      `TM ${result.tmFixtures?.length ?? 0} fixtures · SS ${ssIds} ids · fetching goals and assists${applyLineups ? " + XIs" : ""}…`,
     );
 
     const enrichRows = await SofaScoreSync.fetchWeekEnrichment(
       withIds.map((f) => f.sofaScoreEventId),
-      { lineups: false },
+      { lineups: applyLineups },
     );
     const byEventId = new Map(enrichRows.map((r) => [String(r.eventId), r]));
 
@@ -13978,17 +16576,18 @@ async function fetchGameweekHybrid() {
         fix.base,
         {
           eventId: fix.sofaScoreEventId,
-          lineups: null,
+          lineups: enrich.lineups,
           goalEvents: enrich.goalEvents,
           error: enrich.error || "",
         },
         {
           applyGoals,
-          applyLineups: false,
+          applyLineups,
           source: "gw-fetch",
         },
       );
       if (item?.changes?.includes("goals")) ssGoals += 1;
+      if (item?.changes?.includes("lineups")) ssLineups += 1;
       if (!enrich.error) ssEnriched += 1;
       else ssFailed += 1;
     }
@@ -13998,6 +16597,7 @@ async function fetchGameweekHybrid() {
       `SS ${ssIds} ids`,
       `goals ${ssEnriched}/${ssIds || 0}`,
       ssGoals ? `${ssGoals} with scorers` : null,
+      applyLineups ? `XI ${ssLineups}/${ssIds || 0}` : "XI skipped",
       ssFailed ? `${ssFailed} SS errors` : null,
       `queued +${tmAdded}/${tmSynced} updates`,
     ]
@@ -14359,6 +16959,33 @@ function bindMatchweek() {
       renderPanel();
     });
   });
+  document.querySelectorAll("[data-mw-status-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      persistMwEditorDraftFromDom();
+      const next = btn.getAttribute("data-mw-status-filter") || "all";
+      mwStatusFilter = mwStatusFilter === next && btn.closest(".matchweek-stat-row") ? "all" : next;
+      mwLineupPage = 1;
+      renderPanel();
+      document.querySelector(".matchweek-fixtures-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+  $("#mwFixtureSearch")?.addEventListener("input", () => {
+    mwFixtureSearch = $("#mwFixtureSearch")?.value || "";
+  });
+  $("#mwFixtureSearch")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      persistMwEditorDraftFromDom();
+      mwFixtureSearch = $("#mwFixtureSearch")?.value || "";
+      renderPanel();
+      $("#mwFixtureSearch")?.focus();
+    }
+  });
+  $("#mwFixtureSearch")?.addEventListener("change", () => {
+    persistMwEditorDraftFromDom();
+    mwFixtureSearch = $("#mwFixtureSearch")?.value || "";
+    renderPanel();
+  });
   $("#mwClubFilter")?.addEventListener("change", () => {
     persistMwEditorDraftFromDom();
     mwClubFilter = $("#mwClubFilter")?.value || "";
@@ -14368,7 +16995,8 @@ function bindMatchweek() {
   document.querySelectorAll("[data-mw-fixtures-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
       persistMwEditorDraftFromDom();
-      mwFixturesView = btn.getAttribute("data-mw-fixtures-view") === "lineups" ? "lineups" : "matches";
+      const view = btn.getAttribute("data-mw-fixtures-view") || "matches";
+      mwFixturesView = view === "workspace" ? "workspace" : view === "lineups" ? "lineups" : "matches";
       if (mwFixturesView === "lineups") mwLineupPage = 1;
       renderPanel();
     });
@@ -14426,27 +17054,40 @@ function bindMatchweek() {
   const startNewFixture = () => {
     leaveMwReviewEditor({ persist: true });
     matchEditId = "";
+    mwCreatingFixture = true;
     stageMwEditorDraft(null);
     renderPanel();
     $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   $("#btnNewMwMatch")?.addEventListener("click", startNewFixture);
   $("#btnNewMwMatchEmpty")?.addEventListener("click", startNewFixture);
+  $("#btnNewMwMatchCollapsed")?.addEventListener("click", startNewFixture);
 
-  $("#btnCancelMwMatch")?.addEventListener("click", () => {
-    leaveMwReviewEditor({ persist: true });
-    matchEditId = "";
-    stageMwEditorDraft(null);
+  const closeEditorToList = () => {
+    closeMwEditor();
     renderPanel();
-  });
+    document.querySelector(".matchweek-fixtures-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  $("#btnCancelMwMatch")?.addEventListener("click", closeEditorToList);
+  $("#btnCloseMwEditor")?.addEventListener("click", closeEditorToList);
 
   document.querySelectorAll("[data-edit-mw-match]").forEach((btn) => {
     btn.addEventListener("click", () => {
       leaveMwReviewEditor({ persist: true });
+      mwCreatingFixture = false;
       matchEditId = btn.getAttribute("data-edit-mw-match") || "";
       stageMwEditorDraft(null);
       renderPanel();
       $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+
+  document.querySelectorAll("[data-record-pos-match]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const matchId = btn.getAttribute("data-record-pos-match") || "";
+      const side = btn.getAttribute("data-record-pos-side") === "away" ? "away" : "home";
+      if (!matchId) return;
+      navigateMatchweekToPlayersPositions(matchId, side);
     });
   });
 
@@ -14513,6 +17154,97 @@ function bindCopyLineupHandlers() {
   });
   $("#btnTmFetchGoalsAssists")?.addEventListener("click", () => {
     fetchTransfermarktGoalsAssistsForEditor();
+  });
+
+  bindLineupRosterPickHandlers();
+}
+
+function bindLineupRosterPickHandlers() {
+  document.querySelectorAll("[data-roster-pick]").forEach((root) => {
+    const side = root.getAttribute("data-roster-pick");
+    if (side !== "home" && side !== "away") return;
+
+    const onPickChange = (cb) => {
+      if (cb.checked && syncRosterPickCount(side) > LINEUP_SLOTS) {
+        cb.checked = false;
+        syncRosterPickCount(side);
+        toast(`Maximum ${LINEUP_SLOTS} players in the XI`);
+        return;
+      }
+      syncRosterPickCount(side);
+    };
+
+    root.querySelectorAll("[data-roster-pick-id]").forEach((cb) => {
+      cb.addEventListener("change", () => onPickChange(cb));
+    });
+    root.querySelectorAll("[data-roster-manual-keep]").forEach((cb) => {
+      cb.addEventListener("change", () => onPickChange(cb));
+    });
+
+    root.querySelector(`[data-roster-pick-apply="${side}"]`)?.addEventListener("click", () => {
+      applyRosterPicksToEditor(side);
+    });
+
+    root.querySelector(`[data-roster-pick-clear="${side}"]`)?.addEventListener("click", () => {
+      root.querySelectorAll("[data-roster-pick-id]").forEach((cb) => {
+        cb.checked = false;
+      });
+      root.querySelectorAll("[data-roster-manual-keep]").forEach((cb) => {
+        cb.checked = false;
+      });
+      root.querySelector("[data-roster-manual-list]")?.replaceChildren();
+      syncRosterPickCount(side);
+      toast(`Cleared ${side} roster picks`);
+    });
+
+    root.querySelector(`[data-roster-manual-add="${side}"]`)?.addEventListener("click", () => {
+      const nameInput = root.querySelector("[data-roster-manual-add-name]");
+      const numInput = root.querySelector("[data-roster-manual-add-num]");
+      const name = stripCaptainSuffix(String(nameInput?.value || "").trim());
+      if (!name) return toast("Enter a manual player name");
+      if (syncRosterPickCount(side) >= LINEUP_SLOTS) return toast(`Maximum ${LINEUP_SLOTS} players in the XI`);
+      const numRaw = numInput?.value;
+      const number = numRaw === "" || numRaw == null ? "" : Number(numRaw);
+      if (number !== "" && (!Number.isFinite(number) || number < 0 || number > 99)) {
+        return toast("Shirt number must be 0–99");
+      }
+      const list = root.querySelector("[data-roster-manual-list]");
+      if (!list) return;
+      const label = `${number !== "" && Number.isFinite(number) ? number : "—"} · ${name}`;
+      const row = document.createElement("label");
+      row.className = "mw-roster-pick__row mw-roster-pick__row--manual";
+      row.setAttribute("data-roster-manual-chip", "1");
+      row.innerHTML = `<input type="checkbox" data-roster-manual-keep checked />
+        <span class="mw-roster-pick__name">${esc(label)}</span>
+        <span class="mw-roster-pick__meta admin-muted">Manual</span>
+        <button type="button" class="mw-roster-pick__chip-x" data-roster-manual-remove aria-label="Remove ${esc(name)}">×</button>
+        <input type="hidden" data-roster-manual-name value="${esc(name)}" />
+        <input type="hidden" data-roster-manual-num value="${esc(number === "" || !Number.isFinite(number) ? "" : number)}" />
+        <input type="hidden" data-roster-manual-cap value="" />`;
+      const keepCb = row.querySelector("[data-roster-manual-keep]");
+      keepCb?.addEventListener("change", () => onPickChange(keepCb));
+      row.querySelector("[data-roster-manual-remove]")?.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        row.remove();
+        syncRosterPickCount(side);
+      });
+      list.appendChild(row);
+      if (nameInput) nameInput.value = "";
+      if (numInput) numInput.value = "";
+      syncRosterPickCount(side);
+    });
+
+    root.querySelectorAll("[data-roster-manual-remove]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        btn.closest("[data-roster-manual-chip]")?.remove();
+        syncRosterPickCount(side);
+      });
+    });
+
+    syncRosterPickCount(side);
   });
 }
 
@@ -15545,6 +18277,7 @@ function bindSquadDepth() {
   $("#sdTeam")?.addEventListener("change", () => {
     squadDepthTeamFilter = $("#sdTeam")?.value ?? "";
     squadDepthDraft = null;
+    squadDepthPosPreview = null;
     renderPanel();
   });
 
@@ -16168,6 +18901,459 @@ function playerLineupTagChoices(formation) {
 
 const MATCH_POSITION_TAGS = ["GK", "CB", "RB", "LB", "RM", "LM", "DM", "CM", "AM", "RAM", "LAM", "RW", "LW", "CF"];
 
+/** Fixture-list filter for the Players-tab match positions panel. Phase 9C default: Not recorded. */
+let playerMatchPosFilter = "open";
+/** Phase 9C: unsaved match-position edits in the current player workspace. */
+let playerMatchPosDirty = false;
+/**
+ * Phase 9D cross-tab context (in-memory only; opening never writes records).
+ * @type {{ type: string, matchId: string, teamId?: string, side?: string, leagueId?: string, matchweek?: number, playerId?: string, focusMatchId?: string } | null}
+ */
+let phase9dContext = null;
+/** Unsaved edits on the club×fixture recording board (Phase 9D). */
+let clubMatchPosDirty = false;
+
+function p9d() {
+  return typeof Phase9DIntegration !== "undefined" ? Phase9DIntegration : null;
+}
+
+function matchPosWorkspaceDirty() {
+  return Boolean(playerMatchPosDirty || clubMatchPosDirty);
+}
+
+function confirmLeaveMatchPosWorkspace() {
+  if (!matchPosWorkspaceDirty()) return true;
+  return window.confirm("You have unsaved match-position edits. Leave without saving?");
+}
+
+function clearPhase9dContext() {
+  phase9dContext = null;
+  clubMatchPosDirty = false;
+}
+
+function setLeagueMatchweekContext(leagueId, matchweek) {
+  const lid = String(leagueId || "").trim();
+  const mw = Number(matchweek) || 0;
+  if (!lid || mw <= 0) return;
+  if (leagueFilter !== lid) leagueFilter = lid;
+  const prev = FCDataStore.getLeagueMeta(lid) || {};
+  if (Number(prev.matchweek) === mw) return;
+  FCDataStore.setLeagueMeta(lid, {
+    ...prev,
+    matchweek: mw,
+    matchweekTitle: prev.matchweekTitle || `Matchweek ${mw}`,
+  });
+}
+
+function navigateMatchweekToPlayersPositions(matchId, side) {
+  if (!confirmLeaveMatchPosWorkspace()) return;
+  if (!confirmLeaveLeagueForm()) return;
+  const match = state().matches.find((m) => m.id === matchId);
+  if (!match) return toast("Fixture not found");
+  const teamId = side === "away" ? match.awayTeamId : match.homeTeamId;
+  const built =
+    p9d()?.buildMatchweekToPlayersNav?.({ match, teamId, side }) ||
+    null;
+  if (!built?.ok) {
+    return toast(built?.error || "Position recording unavailable for this fixture");
+  }
+  const g = p9d()?.workspaceOpenGuarantees?.() || {};
+  if (g.createsRecords || g.autoSave) return toast("Blocked unsafe open");
+  phase9dContext = { ...built.context };
+  clubMatchPosDirty = false;
+  leagueFormDirty = false;
+  setLeagueMatchweekContext(built.context.leagueId, built.context.matchweek);
+  playersViewMode = "squad";
+  playerTeamFilter = built.context.teamId;
+  playersPosFilter = "all";
+  playersIgGapOnly = false;
+  playerSearchQuery = "";
+  clearTmSyncState();
+  activeTab = "players";
+  renderNav();
+  renderPanel();
+  requestAnimationFrame(() => {
+    $("#clubMatchPosBoard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
+function clubMatchPosGroupKey(kind) {
+  return kind === "played" || kind === "need-pos" ? "played" : "out";
+}
+
+function clubMatchPosKindSortRank(kind) {
+  if (kind === "need-pos") return 0;
+  if (kind === "played") return 1;
+  if (kind === "dnp") return 2;
+  if (kind === "unknown") return 3;
+  return 4;
+}
+
+function clubMatchPosRowHtml(p, matchId, status, pos, kind) {
+  const roleDefault = String(p.role ?? "").trim().toUpperCase();
+  const name = stripCaptainSuffix(p.name);
+  const num = formatJerseyNumber(p.number);
+  const search = `${num} ${name} ${p.role || p.pos || ""}`.trim().toLowerCase();
+  return `<div class="club-match-pos__row is-${kind}" data-club-pos-player="${esc(p.id)}" data-pos-kind="${kind}" data-club-pos-search="${esc(search)}">
+    <div class="club-match-pos__player">
+      <span class="club-match-pos__num">${esc(num)}</span>
+      <span class="club-match-pos__name">${esc(name)}</span>
+      <span class="admin-muted">${esc(p.role || p.pos || "")}</span>
+      <em class="player-match-pos__kind" data-pos-kind-label>${esc(matchPositionKindLabel(kind))}</em>
+      ${kind === "need-pos" ? `<span class="player-match-pos__incomplete">Needs position</span>` : ""}
+    </div>
+    <select class="mw-select club-match-pos__status" data-club-pos-status aria-label="Appearance ${esc(name)}">
+      <option value=""${!status ? " selected" : ""}>Not recorded</option>
+      <option value="played"${status === "played" ? " selected" : ""}>Played</option>
+      <option value="dnp"${status === "dnp" ? " selected" : ""}>DNP</option>
+      <option value="unknown"${status === "unknown" ? " selected" : ""}>Unknown</option>
+    </select>
+    <select class="mw-select club-match-pos__tag" data-club-pos-tag aria-label="Position ${esc(name)}"${status === "played" ? "" : " disabled"}>
+      <option value="">Position</option>
+      ${[...new Set([...MATCH_POSITION_TAGS, pos, roleDefault].filter(Boolean))]
+        .map((tag) => `<option value="${esc(tag)}"${tag === pos ? " selected" : ""}>${esc(tag)}</option>`)
+        .join("")}
+    </select>
+    <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-edit-player="${esc(p.id)}" title="Open full player workspace">Player</button>
+  </div>`;
+}
+
+function clubMatchPosGroupHtml(key, title, entries) {
+  const body = entries.length
+    ? entries.map((e) => clubMatchPosRowHtml(e.p, e.matchId, e.status, e.pos, e.kind)).join("")
+    : `<p class="admin-muted club-match-pos__empty mb-0">None in this group</p>`;
+  return `<div class="club-match-pos__group" data-club-pos-group="${key}">
+    <div class="club-match-pos__group-head">
+      <span class="club-match-pos__group-title">${esc(title)}</span>
+      <span class="club-match-pos__group-count" data-club-pos-group-count>${entries.length}</span>
+    </div>
+    ${body}
+  </div>`;
+}
+
+function refreshClubMatchPosGroupMeta(list) {
+  if (!list) return;
+  const root = list.closest("#clubMatchPosBoard");
+  const q = String(root?.querySelector("[data-club-pos-filter]")?.value || "").trim();
+  list.querySelectorAll("[data-club-pos-group]").forEach((group) => {
+    const rows = [...group.querySelectorAll("[data-club-pos-player]")];
+    const total = rows.length;
+    const visible = rows.filter((row) => !row.hidden).length;
+    const countEl = group.querySelector("[data-club-pos-group-count]");
+    if (countEl) countEl.textContent = q ? `${visible}/${total}` : String(total);
+    group.hidden = Boolean(q) && total > 0 && visible === 0;
+    const empty = group.querySelector(".club-match-pos__empty");
+    if (total === 0 && !empty) {
+      group.insertAdjacentHTML(
+        "beforeend",
+        `<p class="admin-muted club-match-pos__empty mb-0">None in this group</p>`,
+      );
+    } else if (total > 0 && empty) {
+      empty.remove();
+    }
+  });
+}
+
+function applyClubMatchPosSearch(root = $("#clubMatchPosBoard")) {
+  if (!root) return;
+  const input = root.querySelector("[data-club-pos-filter]");
+  const q = String(input?.value || "")
+    .trim()
+    .toLowerCase();
+  const list = root.querySelector(".club-match-pos__list");
+  if (!list) return;
+  let shown = 0;
+  list.querySelectorAll("[data-club-pos-player]").forEach((row) => {
+    const hay = String(row.getAttribute("data-club-pos-search") || "").toLowerCase();
+    const match = !q || hay.includes(q);
+    row.hidden = !match;
+    if (match) shown += 1;
+  });
+  refreshClubMatchPosGroupMeta(list);
+  const clearBtn = root.querySelector("[data-club-pos-filter-clear]");
+  if (clearBtn) clearBtn.hidden = !q;
+  let empty = root.querySelector("[data-club-pos-search-empty]");
+  if (q && shown === 0) {
+    const msg = `No players match “${q}”`;
+    if (!empty) {
+      list.insertAdjacentHTML(
+        "afterend",
+        `<p class="admin-muted club-match-pos__search-empty mb-0" data-club-pos-search-empty>${esc(msg)}</p>`,
+      );
+    } else {
+      empty.hidden = false;
+      empty.textContent = msg;
+    }
+  } else if (empty) {
+    empty.hidden = true;
+  }
+}
+
+function moveClubMatchPosRowToGroup(row, kind) {
+  const list = row.closest(".club-match-pos__list");
+  if (!list) return;
+  const key = clubMatchPosGroupKey(kind);
+  const group = list.querySelector(`[data-club-pos-group="${key}"]`);
+  if (!group) return;
+  group.hidden = false;
+  group.querySelector(".club-match-pos__empty")?.remove();
+  const rank = clubMatchPosKindSortRank(kind);
+  const siblings = [...group.querySelectorAll("[data-club-pos-player]")].filter((r) => r !== row);
+  let placed = false;
+  for (const sib of siblings) {
+    if (clubMatchPosKindSortRank(sib.getAttribute("data-pos-kind") || "open") > rank) {
+      sib.before(row);
+      placed = true;
+      break;
+    }
+  }
+  if (!placed) group.appendChild(row);
+  applyClubMatchPosSearch(list.closest("#clubMatchPosBoard"));
+}
+
+function clubMatchPosBoardHtml(teamId) {
+  const ctx = phase9dContext;
+  if (!ctx || ctx.type !== "record-positions") return "";
+  if (!teamId || ctx.teamId !== teamId) return "";
+  const match = state().matches.find((m) => m.id === ctx.matchId);
+  if (!match) {
+    return `<section class="mw-card mw-card--striped phase9d-club-board" id="clubMatchPosBoard">
+      <p class="admin-muted mb-0">Selected fixture is no longer available.</p>
+      <button type="button" class="mw-btn-ghost" id="btnClearPhase9dContext">Dismiss</button>
+    </section>`;
+  }
+  const team = state().teams.find((t) => t.id === teamId);
+  const teamNameById = Object.fromEntries(state().teams.map((t) => [t.id, t.name]));
+  const summary =
+    p9d()?.fixtureContextSummary?.(match, { teamId, teamNameById }) || {
+      matchday: match.matchday || "",
+      date: match.time || "",
+      opponentName: "",
+      scoreLabel: "—",
+      side: ctx.side || "",
+    };
+  const roster = playersForTeam(teamId);
+  const prog =
+    p9d()?.clubMatchRecordingProgress?.({
+      matchId: match.id,
+      teamId,
+      rosterPlayers: roster,
+      records: playerPositionRecords(),
+    }) || { ratioLabel: "—", recorded: 0, open: null, needPos: 0, eligibleAvailable: false };
+  const enriched = roster
+    .map((p) => {
+      const rec = playerPositionRecordFor(p.id, match.id);
+      const status = rec?.status || "";
+      const pos = rec?.position || "";
+      const kind = matchPositionRowKind(status, pos);
+      return { p, matchId: match.id, status, pos, kind };
+    })
+    .sort((a, b) => {
+      const rank = clubMatchPosKindSortRank(a.kind) - clubMatchPosKindSortRank(b.kind);
+      return rank !== 0 ? rank : comparePlayerOrder(a.p, b.p);
+    });
+  const playedEntries = enriched.filter((e) => clubMatchPosGroupKey(e.kind) === "played");
+  const outEntries = enriched.filter((e) => clubMatchPosGroupKey(e.kind) === "out");
+  const rows = roster.length
+    ? `${clubMatchPosGroupHtml("played", "Played", playedEntries)}${clubMatchPosGroupHtml("out", "Did not play / not recorded", outEntries)}`
+    : `<p class="admin-muted mb-0">No roster players for ${esc(team?.name || "this club")}. Add players first — no records are invented.</p>`;
+
+  const openLabel =
+    prog.eligibleAvailable && prog.open != null ? `${prog.open} not recorded` : "denominator unavailable";
+  return `<section class="mw-card mw-card--striped phase9d-club-board${clubMatchPosDirty ? " is-dirty" : ""}" id="clubMatchPosBoard" data-club-pos-match="${esc(match.id)}" data-club-pos-team="${esc(teamId)}">
+    <div class="mw-card__stripe" aria-hidden="true"></div>
+    <div class="mw-card-head mw-card-head--icon">
+      <div class="mw-card-head__icon mw-card-head__icon--squad" aria-hidden="true"></div>
+      <div>
+        <h3>Record player positions · ${esc(team?.name || "Club")}</h3>
+        <p>Fixture-first board for one match. Does <strong>not</strong> auto-mark Played/DNP or invent positions. Label below is <strong>recording progress</strong>, not participation.</p>
+      </div>
+      <div class="phase9d-club-board__actions-head">
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-open-mw-fixture="${esc(match.id)}">Return to Matchweek</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnClearPhase9dContext">Dismiss</button>
+      </div>
+    </div>
+    <div class="phase9d-fixture-context phase9d-fixture-context--board">
+      <div class="phase9d-fixture-context__copy">
+        <p class="phase9d-fixture-context__eyebrow">${esc(summary.side === "away" ? "Away" : "Home")} · ${esc(String(match.status || "").toUpperCase() || "FT")}</p>
+        <p class="phase9d-fixture-context__title">${esc(summary.matchday || "Match")} · ${esc(summary.date || "—")} · ${esc(summary.side === "away" ? "@" : "vs")} ${esc(summary.opponentName || "—")} · ${esc(summary.scoreLabel)}</p>
+      </div>
+      <div class="phase9d-club-board__progress" title="Recording progress for current roster. Not lineup completeness.">
+        <span><strong>${esc(prog.ratioLabel)}</strong> recorded</span>
+        <span>${esc(openLabel)}</span>
+        ${prog.needPos ? `<span class="is-incomplete">${prog.needPos} incomplete Played</span>` : ""}
+      </div>
+    </div>
+    ${
+      roster.length
+        ? `<div class="club-match-pos__search">
+        <input class="mw-input" type="search" data-club-pos-filter placeholder="Search name or #" autocomplete="off" aria-label="Search roster on this board" />
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm club-match-pos__search-clear" data-club-pos-filter-clear hidden aria-label="Clear search">Clear</button>
+      </div>`
+        : ""
+    }
+    <div class="club-match-pos__list">${rows}</div>
+    <div class="player-match-pos__actions player-match-pos__actions--sticky">
+      <span class="player-match-pos__unsaved" data-club-pos-unsaved ${clubMatchPosDirty ? "" : "hidden"}>Unsaved changes</span>
+      <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSaveClubMatchPositions"${roster.length ? "" : " disabled"}>Save match positions</button>
+    </div>
+  </section>`;
+}
+
+function placeClubMatchPosRow(row) {
+  const status = row.querySelector("[data-club-pos-status]")?.value || "";
+  const posSel = row.querySelector("[data-club-pos-tag]");
+  const pos = posSel?.value || "";
+  if (posSel) posSel.disabled = status !== "played";
+  const kind = matchPositionRowKind(status, pos);
+  row.classList.remove("is-open", "is-need-pos", "is-played", "is-dnp", "is-unknown");
+  row.classList.add(`is-${kind}`);
+  row.setAttribute("data-pos-kind", kind);
+  const label = row.querySelector("[data-pos-kind-label]");
+  if (label) label.textContent = matchPositionKindLabel(kind);
+  let incomplete = row.querySelector(".player-match-pos__incomplete");
+  if (kind === "need-pos") {
+    if (!incomplete) {
+      row.querySelector(".club-match-pos__player")?.insertAdjacentHTML(
+        "beforeend",
+        `<span class="player-match-pos__incomplete">Needs position</span>`,
+      );
+    }
+  } else if (incomplete) {
+    incomplete.remove();
+  }
+  moveClubMatchPosRowToGroup(row, kind);
+}
+
+function markClubMatchPosDirty(on = true) {
+  clubMatchPosDirty = Boolean(on);
+  const root = $("#clubMatchPosBoard");
+  root?.classList.toggle("is-dirty", clubMatchPosDirty);
+  const badge = root?.querySelector("[data-club-pos-unsaved]");
+  if (badge) badge.hidden = !clubMatchPosDirty;
+  const saveBtn = $("#btnSaveClubMatchPositions");
+  if (saveBtn) saveBtn.classList.toggle("is-unsaved", clubMatchPosDirty);
+}
+
+function saveClubMatchPositionsFromDom() {
+  const root = $("#clubMatchPosBoard");
+  const matchId = root?.getAttribute("data-club-pos-match") || phase9dContext?.matchId || "";
+  const teamId = root?.getAttribute("data-club-pos-team") || phase9dContext?.teamId || "";
+  const match = state().matches.find((m) => m.id === matchId);
+  const team = state().teams.find((t) => t.id === teamId);
+  if (!match || !team) return toast("Fixture or club missing");
+  const writes = [];
+  let removed = 0;
+  let skippedPlayed = 0;
+  root.querySelectorAll("[data-club-pos-player]").forEach((row) => {
+    const playerId = row.getAttribute("data-club-pos-player");
+    const status = row.querySelector("[data-club-pos-status]")?.value || "";
+    const position = row.querySelector("[data-club-pos-tag]")?.value || "";
+    if (!playerId) return;
+    if (!status) {
+      if (playerPositionRecordFor(playerId, matchId)) {
+        FCDataStore.removePlayerMatchPosition(playerId, matchId);
+        removed += 1;
+      }
+      return;
+    }
+    if (status === "played" && !position) {
+      skippedPlayed += 1;
+      return;
+    }
+    writes.push({
+      playerId,
+      matchId,
+      season: team.leagueId || match.leagueId || "",
+      teamId,
+      position,
+      status,
+      notes: "",
+      source: "manual",
+    });
+  });
+  if (skippedPlayed && !writes.length && !removed) {
+    toast(`${skippedPlayed} Played row${skippedPlayed === 1 ? "" : "s"} need a position — nothing saved`);
+    root.querySelector(".club-match-pos__row.is-need-pos")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+  const saved = FCDataStore.upsertPlayerMatchPositions(writes);
+  const bits = [`${saved} set`];
+  if (removed) bits.push(`${removed} cleared`);
+  if (skippedPlayed) bits.push(`${skippedPlayed} played skipped (need position)`);
+  toast(`Match positions saved (${bits.join(", ")})`);
+  clubMatchPosDirty = false;
+  renderPanel();
+}
+
+function bindClubMatchPosBoard() {
+  const root = $("#clubMatchPosBoard");
+  if (!root) return;
+  root.querySelectorAll("[data-club-pos-status], [data-club-pos-tag]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const row = sel.closest("[data-club-pos-player]");
+      if (row) placeClubMatchPosRow(row);
+      markClubMatchPosDirty(true);
+    });
+  });
+  const filterInput = root.querySelector("[data-club-pos-filter]");
+  filterInput?.addEventListener("input", () => applyClubMatchPosSearch(root));
+  filterInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      filterInput.value = "";
+      applyClubMatchPosSearch(root);
+      filterInput.blur();
+    }
+  });
+  root.querySelector("[data-club-pos-filter-clear]")?.addEventListener("click", () => {
+    if (filterInput) filterInput.value = "";
+    applyClubMatchPosSearch(root);
+    filterInput?.focus();
+  });
+  $("#btnSaveClubMatchPositions")?.addEventListener("click", saveClubMatchPositionsFromDom);
+  $("#btnClearPhase9dContext")?.addEventListener("click", () => {
+    if (!confirmLeaveMatchPosWorkspace()) return;
+    clearPhase9dContext();
+    renderPanel();
+  });
+  root.querySelectorAll("[data-open-mw-fixture]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      navigatePlayersToMatchweekFixture(btn.getAttribute("data-open-mw-fixture") || "", {
+        teamId: root.getAttribute("data-club-pos-team") || "",
+      });
+    });
+  });
+}
+
+function navigatePlayersToMatchweekFixture(matchId, { playerId = "", teamId = "" } = {}) {
+  if (!confirmLeaveMatchPosWorkspace()) return;
+  const match = state().matches.find((m) => m.id === matchId);
+  if (!match) return toast("Fixture not found");
+  const built =
+    p9d()?.buildPlayersToMatchweekNav?.({
+      match,
+      playerId: playerId || $("#playerEditId")?.value || "",
+      teamId: teamId || playerTeamFilter || "",
+    }) || null;
+  if (!built?.ok) return toast(built?.error || "Cannot open Matchweek");
+  if (matchPosWorkspaceDirty()) {
+    playerMatchPosDirty = false;
+    clubMatchPosDirty = false;
+  }
+  phase9dContext = { ...built.context };
+  setLeagueMatchweekContext(built.context.leagueId, built.context.matchweek);
+  matchEditId = built.context.matchId;
+  mwFixturesView = "matches";
+  activeTab = "league";
+  renderNav();
+  renderPanel();
+  requestAnimationFrame(() => {
+    document
+      .querySelector(`[data-match-id="${CSS.escape(built.context.matchId)}"]`)
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+}
+
 function playerPositionRecords() {
   return state()?.playerMatchPositions ?? [];
 }
@@ -16179,106 +19365,32 @@ function playerPositionRecordFor(playerId, matchId) {
 }
 
 function positionCountsForPlayer(playerId, teamId) {
+  if (typeof FCDataStore.buildIndexedPositionCountsForPlayer === "function") {
+    return FCDataStore.buildIndexedPositionCountsForPlayer(playerId, teamId);
+  }
+  if (typeof SquadDepth?.buildPositionCountsFromRecords === "function") {
+    const built = SquadDepth.buildPositionCountsFromRecords(playerPositionRecords(), {
+      teamId: teamId || undefined,
+      rosterIds: playerId ? new Set([playerId]) : undefined,
+      matches: state().matches ?? [],
+    });
+    return built[playerId] || {};
+  }
   const counts = {};
+  const seen = new Set();
   for (const row of playerPositionRecords()) {
     if (row.playerId !== playerId || row.status !== "played") continue;
-    if (teamId && row.teamId && row.teamId !== teamId) continue;
+    if (teamId) {
+      if (!row.teamId || row.teamId !== teamId) continue;
+    }
     const tag = String(row.position ?? "").trim().toUpperCase();
     if (!tag) continue;
+    const key = `${row.playerId}__${row.matchId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     counts[tag] = (counts[tag] || 0) + 1;
   }
   return counts;
-}
-
-function renderPlayerMatchPositions() {
-  const root = $("#playerMatchPositions");
-  if (!root) return;
-  const playerId = $("#playerEditId")?.value || "";
-  const player = playerId ? state().players.find((p) => p.id === playerId) : null;
-  if (!player) {
-    root.hidden = true;
-    root.classList.add("admin-hidden");
-    root.innerHTML = "";
-    return;
-  }
-  const team = state().teams.find((t) => t.id === player.teamId);
-  const leagueId = team?.leagueId || leagueFilter;
-  const fixtures = (state().matches ?? [])
-    .filter(
-      (m) =>
-        m.leagueId === leagueId &&
-        (m.homeTeamId === player.teamId || m.awayTeamId === player.teamId || playerPositionRecordFor(player.id, m.id)),
-    )
-    .sort((a, b) => (parseMwNumber(a.matchday) || 0) - (parseMwNumber(b.matchday) || 0));
-  const counts = positionCountsForPlayer(player.id, player.teamId);
-  const tally = Object.entries(counts)
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .map(([tag, n]) => `${tag} ${n}`)
-    .join(" · ");
-  const openRows = [];
-  const setRows = [];
-  for (const m of fixtures) {
-    const rec = playerPositionRecordFor(player.id, m.id);
-    const status = rec?.status || "";
-    const pos = rec?.position || "";
-    const oppId = m.homeTeamId === player.teamId ? m.awayTeamId : m.homeTeamId;
-    const opp = state().teams.find((t) => t.id === oppId);
-    const home = m.homeTeamId === player.teamId;
-    const week = parseMwNumber(m.matchday);
-    const label = week > 0 ? `GW${week}` : esc(m.matchday || "Match");
-    const kind = matchPositionRowKind(status, pos);
-    const html = `<div class="player-match-pos__row is-${kind}" data-pos-match="${esc(m.id)}" data-pos-team="${esc(home ? m.homeTeamId : m.awayTeamId)}" data-pos-week="${week || 0}">
-            <div class="player-match-pos__fix">
-              <strong>${label}</strong>
-              <span>${home ? "vs" : "at"} ${esc(opp?.name ?? "—")} · ${esc(m.score ? `${m.score[0]}–${m.score[1]}` : "—")}</span>
-            </div>
-            <select class="mw-select player-match-pos__status" data-pos-status aria-label="Appearance">
-              <option value=""${!status ? " selected" : ""}>Not set</option>
-              <option value="played"${status === "played" ? " selected" : ""}>Played</option>
-              <option value="dnp"${status === "dnp" ? " selected" : ""}>Did not play</option>
-              <option value="unknown"${status === "unknown" ? " selected" : ""}>Unknown</option>
-            </select>
-            <select class="mw-select player-match-pos__tag" data-pos-tag aria-label="Position"${status === "played" ? "" : " disabled"}>
-              <option value="">Position</option>
-              ${[...new Set([...MATCH_POSITION_TAGS, pos].filter(Boolean))]
-                .map((tag) => `<option value="${esc(tag)}"${tag === pos ? " selected" : ""}>${esc(tag)}</option>`)
-                .join("")}
-            </select>
-          </div>`;
-    if (matchPositionRowIsSet(kind)) setRows.push(html);
-    else openRows.push(html);
-  }
-  const rows = fixtures.length
-    ? `<div class="player-match-pos__section" data-pos-section="open"${openRows.length ? "" : " hidden"}>
-        <div class="player-match-pos__section-label">Still to set <span data-pos-count="open">${openRows.length}</span></div>
-        <div class="player-match-pos__list" data-pos-list="open">${openRows.join("")}</div>
-      </div>
-      <div class="player-match-pos__section player-match-pos__section--set" data-pos-section="set"${setRows.length ? "" : " hidden"}>
-        <div class="player-match-pos__section-label">Set <span data-pos-count="set">${setRows.length}</span></div>
-        <div class="player-match-pos__list" data-pos-list="set">${setRows.join("")}</div>
-      </div>`
-    : `<p class="admin-muted mb-0">No fixtures for ${esc(team?.name ?? "this club")} yet. Add matchweek results first. Nothing is assumed.</p>`;
-
-  root.innerHTML = `
-    <div class="player-match-pos__head">
-      <h4 class="player-lineup__title">Match positions</h4>
-      <p class="mw-field-note admin-muted mb-0">One position per fixture for ${esc(player.name)}. A week leaves <strong>Still to set</strong> until you choose an appearance. Played weeks turn green once a position is picked. This does not change the player’s profile position${tally ? `. Recorded: ${esc(tally)}` : ""}.</p>
-    </div>
-    ${rows}
-    <div class="player-match-pos__actions">
-      <button type="button" class="mw-btn-danger" id="btnResetOpenClubMatchPositions" title="Clear saved match positions for every player at this club, all gameweeks">Reset club positions</button>
-      <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSavePlayerPositions"${fixtures.length ? "" : " disabled"}>Save match positions</button>
-    </div>`;
-  root.hidden = false;
-  root.classList.remove("admin-hidden");
-  root.querySelectorAll("[data-pos-status], [data-pos-tag]").forEach((sel) => {
-    sel.addEventListener("change", () => {
-      const row = sel.closest("[data-pos-match]");
-      if (row) placeMatchPositionRow(row);
-    });
-  });
-  $("#btnSavePlayerPositions")?.addEventListener("click", savePlayerMatchPositionsFromDom);
-  $("#btnResetOpenClubMatchPositions")?.addEventListener("click", () => resetClubMatchPositions(player.teamId));
 }
 
 function matchPositionRowKind(status, pos) {
@@ -16293,6 +19405,375 @@ function matchPositionRowIsSet(kind) {
   return kind === "played" || kind === "need-pos" || kind === "dnp" || kind === "unknown";
 }
 
+function matchPositionKindLabel(kind) {
+  if (kind === "played") return "Played";
+  if (kind === "need-pos") return "Played (needs pos)";
+  if (kind === "dnp") return "DNP";
+  if (kind === "unknown") return "Unknown";
+  return "Not recorded";
+}
+
+function matchPositionProgress(fixtures, playerId) {
+  let recorded = 0;
+  let played = 0;
+  let dnp = 0;
+  let unknown = 0;
+  let open = 0;
+  const seen = new Set();
+  for (const m of fixtures) {
+    if (!m?.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    const rec = playerPositionRecordFor(playerId, m.id);
+    const kind = matchPositionRowKind(rec?.status || "", rec?.position || "");
+    if (kind === "open") open += 1;
+    else {
+      recorded += 1;
+      if (kind === "played") played += 1;
+      else if (kind === "dnp") dnp += 1;
+      else if (kind === "unknown") unknown += 1;
+      else if (kind === "need-pos") played += 1;
+    }
+  }
+  return { total: seen.size, recorded, played, dnp, unknown, open };
+}
+
+function playerMatchPositionFixtures(player) {
+  const team = state().teams.find((t) => t.id === player.teamId);
+  const leagueId = team?.leagueId || leagueFilter;
+  const seen = new Set();
+  const list = [];
+  for (const m of state().matches ?? []) {
+    if (!m?.id || seen.has(m.id)) continue;
+    const onClub = m.leagueId === leagueId && (m.homeTeamId === player.teamId || m.awayTeamId === player.teamId);
+    const hasRec = Boolean(playerPositionRecordFor(player.id, m.id));
+    if (!onClub && !hasRec) continue;
+    if (leagueId && m.leagueId && m.leagueId !== leagueId && !hasRec) continue;
+    seen.add(m.id);
+    list.push(m);
+  }
+  return list.sort((a, b) => {
+    const ta = String(a.time || "");
+    const tb = String(b.time || "");
+    if (ta && tb && ta !== tb) return ta.localeCompare(tb);
+    const wa = parseMwNumber(a.matchday) || 0;
+    const wb = parseMwNumber(b.matchday) || 0;
+    if (wa !== wb) return wa - wb;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+function matchPositionFixtureRowHtml(player, match) {
+  const rec = playerPositionRecordFor(player.id, match.id);
+  const status = rec?.status || "";
+  const pos = rec?.position || "";
+  const home = match.homeTeamId === player.teamId;
+  const oppId = home ? match.awayTeamId : match.homeTeamId;
+  const opp = state().teams.find((t) => t.id === oppId);
+  const week = parseMwNumber(match.matchday);
+  const mwLabel = week > 0 ? `MW ${week}` : String(match.matchday || "Match");
+  const kind = matchPositionRowKind(status, pos);
+  const score =
+    Array.isArray(match.score) && (match.score[0] != null || match.score[1] != null)
+      ? `${Number(match.score[0]) || 0}–${Number(match.score[1]) || 0}`
+      : "—";
+  const when = String(match.time || "").trim() || "—";
+  const venue = home ? "H" : "A";
+  const venueLabel = home ? "Home" : "Away";
+  const focusId = phase9dContext?.focusMatchId || phase9dContext?.matchId || "";
+  const isFocus = focusId && focusId === match.id;
+  return `<div class="player-match-pos__row is-${kind}${isFocus ? " is-focus-fixture" : ""}" data-pos-match="${esc(match.id)}" data-pos-team="${esc(home ? match.homeTeamId : match.awayTeamId)}" data-pos-week="${week || 0}" data-pos-kind="${kind}">
+    <label class="player-match-pos__pick" title="Select this fixture">
+      <input type="checkbox" data-pos-pick aria-label="Select ${esc(mwLabel)}" />
+    </label>
+    <div class="player-match-pos__fixture">
+      <div class="player-match-pos__fixture-top">
+        <span class="player-match-pos__mw">${esc(mwLabel)}</span>
+        <span class="player-match-pos__venue" title="${venueLabel}">${venue}</span>
+        <span class="player-match-pos__opp">${home ? "vs" : "@"} ${esc(opp?.name ?? "—")}</span>
+        <span class="player-match-pos__score">${esc(score)}</span>
+      </div>
+      <div class="player-match-pos__fixture-meta">
+        <span class="player-match-pos__date">${esc(when)}</span>
+        <em class="player-match-pos__kind" data-pos-kind-label>${esc(matchPositionKindLabel(kind))}</em>
+        ${pos && kind === "played" ? `<span class="player-match-pos__recorded-tag">${esc(pos)}</span>` : ""}
+        ${kind === "need-pos" ? `<span class="player-match-pos__incomplete">Needs position</span>` : ""}
+        ${isFocus ? `<span class="player-match-pos__focus-pill">Selected fixture</span>` : ""}
+        <button type="button" class="player-match-pos__open-mw" data-open-mw-fixture="${esc(match.id)}" title="Open this fixture in Matchweek">Open Matchweek</button>
+      </div>
+    </div>
+    <select class="mw-select player-match-pos__status" data-pos-status aria-label="Appearance ${esc(mwLabel)}">
+      <option value=""${!status ? " selected" : ""}>Not recorded</option>
+      <option value="played"${status === "played" ? " selected" : ""}>Played</option>
+      <option value="dnp"${status === "dnp" ? " selected" : ""}>DNP</option>
+      <option value="unknown"${status === "unknown" ? " selected" : ""}>Unknown</option>
+    </select>
+    <select class="mw-select player-match-pos__tag" data-pos-tag aria-label="Position ${esc(mwLabel)}"${status === "played" ? "" : " disabled"} required-when-played>
+      <option value="">Position</option>
+      ${[...new Set([...MATCH_POSITION_TAGS, pos].filter(Boolean))]
+        .map((tag) => `<option value="${esc(tag)}"${tag === pos ? " selected" : ""}>${esc(tag)}</option>`)
+        .join("")}
+    </select>
+  </div>`;
+}
+
+function filterMatchesPlayerPosKind(kind, filter) {
+  if (!filter || filter === "all") return true;
+  if (filter === "open") return kind === "open" || kind === "need-pos";
+  return kind === filter;
+}
+
+function applyPlayerMatchPosFilter(root) {
+  if (!root) return;
+  const filter = root.querySelector("[data-pos-filter].is-active")?.getAttribute("data-pos-filter") || playerMatchPosFilter || "open";
+  playerMatchPosFilter = filter;
+  let visible = 0;
+  root.querySelectorAll("[data-pos-match]").forEach((row) => {
+    const kind = row.getAttribute("data-pos-kind") || matchPositionRowKind(
+      row.querySelector("[data-pos-status]")?.value || "",
+      row.querySelector("[data-pos-tag]")?.value || "",
+    );
+    const show = filterMatchesPlayerPosKind(kind, filter);
+    row.hidden = !show;
+    if (show) visible += 1;
+  });
+  const empty = root.querySelector("[data-pos-filter-empty]");
+  if (empty) empty.hidden = visible > 0;
+  syncMatchPositionBulk(root);
+}
+
+function p9c() {
+  return typeof Phase9CPlayerProfile !== "undefined" ? Phase9CPlayerProfile : null;
+}
+
+function markPlayerMatchPosDirty(on = true) {
+  playerMatchPosDirty = Boolean(on);
+  const root = $("#playerMatchPositions");
+  root?.classList.toggle("is-dirty", playerMatchPosDirty);
+  const badge = root?.querySelector("[data-pos-unsaved]");
+  if (badge) badge.hidden = !playerMatchPosDirty;
+  const saveBtn = $("#btnSavePlayerPositions");
+  if (saveBtn) saveBtn.classList.toggle("is-unsaved", playerMatchPosDirty);
+}
+
+function renderPlayerProfileSummary(player) {
+  const el = $("#playerProfileSummary");
+  if (!el) return;
+  if (!player?.id) {
+    el.hidden = true;
+    el.classList.add("admin-hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const team = state().teams.find((t) => t.id === player.teamId);
+  const records = playerPositionRecords().filter((r) => r.playerId === player.id);
+  const summary =
+    p9c()?.buildPlayerProfileSummary?.({
+      player,
+      records,
+      matches: state().matches ?? [],
+      teams: state().teams ?? [],
+      currentTeam: team,
+    }) || null;
+  if (!summary) {
+    el.hidden = true;
+    el.classList.add("admin-hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const posTally = Object.entries(summary.positionCounts || {})
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tag, n]) => `${tag} ${n}`)
+    .join(" · ");
+  const recentHtml = (summary.recent || [])
+    .map((r) => {
+      const score = Array.isArray(r.score) ? `${r.score[0] ?? 0}–${r.score[1] ?? 0}` : "—";
+      return `<li><span class="player-profile-summary__recent-mw">${esc(r.matchday || "Match")}</span> <span class="player-profile-summary__recent-pos">${esc(r.position)}</span> <span class="admin-muted">${esc(score)}</span></li>`;
+    })
+    .join("");
+  const histClubs = (summary.historicalClubs || [])
+    .map((c) => esc(c.name))
+    .join(" · ");
+  const goalsLabel = summary.goalsAvailable ? String(summary.goals) : "—";
+  const assistsLabel = summary.goalsAvailable ? String(summary.assists) : "—";
+  const goalsTitle = summary.goalsAvailable
+    ? "From match goal events matched by player name"
+    : "No goal-event data in scope — not the same as zero";
+  el.innerHTML = `
+    <div class="player-profile-summary__main">
+      <div class="player-profile-summary__identity">
+        ${adminTeamCrestHtml(team)}
+        <div>
+          <p class="player-profile-summary__eyebrow">Player profile</p>
+          <h4 class="player-profile-summary__name">
+            <span class="player-profile-summary__num">${esc(formatJerseyNumber(summary.number))}</span>
+            ${esc(stripCaptainSuffix(summary.name))}
+            ${summary.captain ? `<span class="player-roster-cap" title="Club captain">C</span>` : ""}
+            ${summary.flag ? `<span class="player-profile-summary__flag">${esc(summary.flag)}</span>` : ""}
+          </h4>
+          <p class="player-profile-summary__club">${esc(summary.clubName || "—")}${summary.nationality ? ` · ${esc(summary.nationality)}` : ""}</p>
+          <p class="player-profile-summary__role">${esc(summary.pos || "—")} · ${esc(summary.role || "—")}</p>
+        </div>
+      </div>
+      <div class="player-profile-summary__stats" aria-label="Player statistics">
+        <span class="player-profile-summary__stat"><span class="player-profile-summary__stat-label">Apps</span><span class="player-profile-summary__stat-val" title="Valid played + position only">${esc(summary.appearancesLabel)}</span></span>
+        <span class="player-profile-summary__stat" title="${esc(goalsTitle)}"><span class="player-profile-summary__stat-label">Goals</span><span class="player-profile-summary__stat-val">${esc(goalsLabel)}</span></span>
+        <span class="player-profile-summary__stat" title="${esc(goalsTitle)}"><span class="player-profile-summary__stat-label">Assists</span><span class="player-profile-summary__stat-val">${esc(assistsLabel)}</span></span>
+      </div>
+    </div>
+    ${posTally ? `<p class="player-profile-summary__tally"><span class="admin-muted">Positions</span> ${esc(posTally)}</p>` : `<p class="player-profile-summary__tally admin-muted">No valid played positions yet</p>`}
+    ${histClubs ? `<p class="player-profile-summary__history"><span class="admin-muted">Also recorded at</span> ${histClubs}</p>` : ""}
+    ${
+      recentHtml
+        ? `<div class="player-profile-summary__recent"><span class="admin-muted">Recent played</span><ul>${recentHtml}</ul></div>`
+        : `<p class="player-profile-summary__recent admin-muted mb-0">No recent played activity</p>`
+    }
+  `;
+  el.hidden = false;
+  el.classList.remove("admin-hidden");
+}
+
+function renderPlayerMatchPositions() {
+  const root = $("#playerMatchPositions");
+  if (!root) return;
+  const playerId = $("#playerEditId")?.value || "";
+  const player = playerId ? state().players.find((p) => p.id === playerId) : null;
+  if (!player) {
+    root.hidden = true;
+    root.classList.add("admin-hidden");
+    root.innerHTML = "";
+    renderPlayerProfileSummary(null);
+    playerMatchPosDirty = false;
+    return;
+  }
+  renderPlayerProfileSummary(player);
+  const team = state().teams.find((t) => t.id === player.teamId);
+  const fixtures = playerMatchPositionFixtures(player);
+  const progress = matchPositionProgress(fixtures, player.id);
+  const allRecords = playerPositionRecords().filter((r) => r.playerId === player.id);
+  const counts =
+    p9c()?.positionDistributionFromRecords?.(allRecords, player.id) ||
+    positionCountsForPlayer(player.id, "");
+  const tally = Object.entries(counts)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tag, n]) => `${tag} ${n}`)
+    .join(" · ");
+  const roleDefault = String(player.role ?? "").trim().toUpperCase();
+  const rowHtml = fixtures.map((m) => matchPositionFixtureRowHtml(player, m)).join("");
+  const bulkPosOptions = [...new Set([...MATCH_POSITION_TAGS, roleDefault].filter(Boolean))]
+    .map((tag) => `<option value="${esc(tag)}"${tag === roleDefault ? " selected" : ""}>${esc(tag)}</option>`)
+    .join("");
+  if (!playerMatchPosFilter) playerMatchPosFilter = "open";
+  const filterBtns = [
+    ["all", "All"],
+    ["open", "Not recorded"],
+    ["played", "Played"],
+    ["dnp", "DNP"],
+    ["unknown", "Unknown"],
+  ]
+    .map(([id, label]) => {
+      const active = (playerMatchPosFilter || "open") === id ? " is-active" : "";
+      return `<button type="button" class="fv-filter__btn${active}" data-pos-filter="${id}" aria-pressed="${(playerMatchPosFilter || "open") === id ? "true" : "false"}">${label}</button>`;
+    })
+    .join("");
+
+  const body = fixtures.length
+    ? `<div class="player-match-pos__progress" aria-live="polite">
+        <div class="player-match-pos__progress-grid">
+          <span><strong>${progress.total}</strong> fixtures</span>
+          <span><strong>${progress.recorded}</strong> recorded</span>
+          <span><strong>${progress.played}</strong> played</span>
+          <span><strong>${progress.dnp}</strong> DNP</span>
+          <span><strong>${progress.unknown}</strong> unknown</span>
+          <span class="is-open-count"><strong>${progress.open}</strong> not recorded</span>
+        </div>
+        ${tally ? `<span class="player-match-pos__tally">Positions · ${esc(tally)}</span>` : `<span class="player-match-pos__tally admin-muted">No valid played positions yet</span>`}
+      </div>
+      <div class="player-match-pos__filters fv-filter" role="tablist" aria-label="Filter fixtures">${filterBtns}</div>
+      <div class="player-match-pos__bulk" data-pos-bulk>
+        <div class="player-match-pos__bulk-picks" role="group" aria-label="Select fixtures">
+          <button type="button" class="mw-btn-ghost players-auto-btn" id="btnPosTickAll">Select all visible</button>
+          <button type="button" class="mw-btn-ghost players-auto-btn" id="btnPosTickOpen">Select not recorded</button>
+          <button type="button" class="mw-btn-ghost players-auto-btn" id="btnPosTickClear">Clear selection</button>
+        </div>
+        <select class="mw-select" id="posBulkStatus" aria-label="Bulk appearance">
+          <option value="played" selected>Played</option>
+          <option value="dnp">DNP</option>
+          <option value="unknown">Unknown</option>
+          <option value="__clear__">Clear record…</option>
+        </select>
+        <select class="mw-select" id="posBulkTag" aria-label="Bulk position">
+          <option value="">Position</option>
+          ${bulkPosOptions}
+        </select>
+        <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnApplyPosBulk" disabled>Apply to selected</button>
+        <span class="player-match-pos__bulk-count admin-muted" data-pos-bulk-count>0 selected</span>
+        <span class="player-match-pos__bulk-preview admin-muted" data-pos-bulk-preview>Select fixtures to apply</span>
+      </div>
+      <div class="player-match-pos__list" data-pos-list="main">${rowHtml}</div>
+      <p class="admin-muted player-match-pos__filter-empty" data-pos-filter-empty hidden>No fixtures in this filter.</p>`
+    : `<p class="admin-muted mb-0">No fixtures for ${esc(team?.name ?? "this club")} yet. Add matchweek results first. Nothing is assumed.</p>`;
+
+  const focusMatchId = phase9dContext?.focusMatchId || phase9dContext?.matchId || "";
+  const focusMatch = focusMatchId ? fixtures.find((m) => m.id === focusMatchId) || state().matches.find((m) => m.id === focusMatchId) : null;
+  const focusCtx =
+    focusMatch &&
+    p9d()?.fixtureContextSummary?.(focusMatch, {
+      teamId: player.teamId,
+      teamNameById: Object.fromEntries(state().teams.map((t) => [t.id, t.name])),
+    });
+  const focusBanner = focusCtx
+    ? `<div class="phase9d-fixture-context" data-phase9d-fixture="${esc(focusCtx.matchId)}">
+        <div class="phase9d-fixture-context__copy">
+          <p class="phase9d-fixture-context__eyebrow">Selected fixture</p>
+          <p class="phase9d-fixture-context__title">${esc(focusCtx.matchday || "Match")} · ${esc(focusCtx.date || "—")} · ${esc(focusCtx.side === "away" ? "@" : "vs")} ${esc(focusCtx.opponentName || "—")} · ${esc(focusCtx.scoreLabel)}</p>
+          <p class="admin-muted mb-0">Opening this workspace does not create records. Save explicitly.</p>
+        </div>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-open-mw-fixture="${esc(focusCtx.matchId)}">Return to Matchweek</button>
+      </div>`
+    : "";
+
+  root.innerHTML = `
+    <div class="player-match-pos__head">
+      <div>
+        <h4 class="player-lineup__title">Match positions · ${esc(team?.name ?? "Club")}</h4>
+        <p class="mw-field-note admin-muted mb-0">Fixture-first. Tick fixtures, apply a status/position, then <strong>Save match positions</strong>. Does not change profile role/pos. Manual records stay protected.</p>
+      </div>
+      <span class="player-match-pos__unsaved" data-pos-unsaved hidden>Unsaved changes</span>
+    </div>
+    ${focusBanner}
+    ${body}
+    <div class="player-match-pos__actions player-match-pos__actions--sticky">
+      <button type="button" class="mw-btn-danger" id="btnResetOpenClubMatchPositions" title="Clear saved match positions for every player at this club, all gameweeks">Reset club positions</button>
+      <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSavePlayerPositions"${fixtures.length ? "" : " disabled"}>Save match positions</button>
+    </div>`;
+  root.hidden = false;
+  root.classList.remove("admin-hidden");
+  playerMatchPosDirty = false;
+  markPlayerMatchPosDirty(false);
+  root.querySelectorAll("[data-pos-status], [data-pos-tag]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const row = sel.closest("[data-pos-match]");
+      if (row) placeMatchPositionRow(row);
+      markPlayerMatchPosDirty(true);
+    });
+  });
+  bindMatchPositionBulk(root);
+  applyPlayerMatchPosFilter(root);
+  $("#btnSavePlayerPositions")?.addEventListener("click", savePlayerMatchPositionsFromDom);
+  $("#btnResetOpenClubMatchPositions")?.addEventListener("click", () => resetClubMatchPositions(player.teamId));
+  root.querySelectorAll("[data-open-mw-fixture]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      navigatePlayersToMatchweekFixture(btn.getAttribute("data-open-mw-fixture") || "", {
+        playerId: player.id,
+        teamId: player.teamId,
+      });
+    });
+  });
+  if (focusMatchId) {
+    root.querySelector(`[data-pos-match="${CSS.escape(focusMatchId)}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
 function placeMatchPositionRow(row) {
   const status = row.querySelector("[data-pos-status]")?.value || "";
   const posSel = row.querySelector("[data-pos-tag]");
@@ -16301,23 +19782,193 @@ function placeMatchPositionRow(row) {
   const kind = matchPositionRowKind(status, pos);
   row.classList.remove("is-open", "is-need-pos", "is-played", "is-dnp", "is-unknown");
   row.classList.add(`is-${kind}`);
-  const bucket = matchPositionRowIsSet(kind) ? "set" : "open";
+  row.setAttribute("data-pos-kind", kind);
+  const label = row.querySelector("[data-pos-kind-label]");
+  if (label) label.textContent = matchPositionKindLabel(kind);
+  const incomplete = row.querySelector(".player-match-pos__incomplete");
+  if (incomplete) incomplete.hidden = kind !== "need-pos";
+  else if (kind === "need-pos" && !row.querySelector(".player-match-pos__incomplete")) {
+    row.querySelector(".player-match-pos__fixture-meta")?.insertAdjacentHTML(
+      "beforeend",
+      `<span class="player-match-pos__incomplete">Needs position</span>`,
+    );
+  }
   const root = row.closest(".player-match-pos");
-  const list = root?.querySelector(`[data-pos-list="${bucket}"]`);
-  if (list && row.parentElement !== list) {
-    const week = Number(row.getAttribute("data-pos-week") || 0);
-    const next = [...list.children].find((el) => Number(el.getAttribute("data-pos-week") || 0) > week);
-    list.insertBefore(row, next || null);
-  }
   if (!root) return;
-  for (const name of ["open", "set"]) {
-    const section = root.querySelector(`[data-pos-section="${name}"]`);
-    const target = root.querySelector(`[data-pos-list="${name}"]`);
-    const count = target ? target.children.length : 0;
-    const badge = root.querySelector(`[data-pos-count="${name}"]`);
-    if (badge) badge.textContent = String(count);
-    if (section) section.hidden = count === 0;
+  refreshPlayerMatchPosProgress(root);
+  applyPlayerMatchPosFilter(root);
+}
+
+function refreshPlayerMatchPosProgress(root) {
+  const prog = root?.querySelector(".player-match-pos__progress");
+  if (!prog) return;
+  const rows = [...root.querySelectorAll("[data-pos-match]")];
+  const kinds = rows.map((row) =>
+    matchPositionRowKind(
+      row.querySelector("[data-pos-status]")?.value || "",
+      row.querySelector("[data-pos-tag]")?.value || "",
+    ),
+  );
+  const progress =
+    p9c()?.matchPositionProgressFromKinds?.(kinds) ||
+    (() => {
+      let recorded = 0;
+      let played = 0;
+      let dnp = 0;
+      let unknown = 0;
+      let open = 0;
+      for (const kind of kinds) {
+        if (kind === "open") open += 1;
+        else {
+          recorded += 1;
+          if (kind === "played" || kind === "need-pos") played += 1;
+          else if (kind === "dnp") dnp += 1;
+          else if (kind === "unknown") unknown += 1;
+        }
+      }
+      return { total: rows.length, recorded, played, dnp, unknown, open };
+    })();
+  prog.innerHTML = `<div class="player-match-pos__progress-grid">
+      <span><strong>${progress.total}</strong> fixtures</span>
+      <span><strong>${progress.recorded}</strong> recorded</span>
+      <span><strong>${progress.played}</strong> played</span>
+      <span><strong>${progress.dnp}</strong> DNP</span>
+      <span><strong>${progress.unknown}</strong> unknown</span>
+      <span class="is-open-count"><strong>${progress.open}</strong> not recorded</span>
+    </div>`;
+}
+
+function selectedMatchPositionRows(root) {
+  return [...(root?.querySelectorAll("[data-pos-match]") ?? [])].filter(
+    (row) => !row.hidden && Boolean(row.querySelector("[data-pos-pick]:checked")),
+  );
+}
+
+function setMatchPositionTicks(root, scope) {
+  const visibleRows = [...root.querySelectorAll("[data-pos-match]")].filter((row) => !row.hidden);
+  if (scope === "none") {
+    root.querySelectorAll("[data-pos-pick]").forEach((el) => {
+      el.checked = false;
+    });
+  } else if (scope === "open") {
+    visibleRows.forEach((row) => {
+      const kind = row.getAttribute("data-pos-kind") || "open";
+      const pick = row.querySelector("[data-pos-pick]");
+      if (pick) pick.checked = kind === "open" || kind === "need-pos";
+    });
+  } else {
+    visibleRows.forEach((row) => {
+      const pick = row.querySelector("[data-pos-pick]");
+      if (pick) pick.checked = true;
+    });
   }
+  syncMatchPositionBulk(root);
+}
+
+function syncMatchPositionBulk(root) {
+  if (!root) return;
+  const visibleRows = [...root.querySelectorAll("[data-pos-match]")].filter((row) => !row.hidden);
+  const openVisible = visibleRows.filter((row) => {
+    const kind = row.getAttribute("data-pos-kind") || "open";
+    return kind === "open" || kind === "need-pos";
+  });
+  const selected = selectedMatchPositionRows(root);
+  const applyBtn = root.querySelector("#btnApplyPosBulk");
+  const countEl = root.querySelector("[data-pos-bulk-count]");
+  const tickAll = root.querySelector("#btnPosTickAll");
+  const tickOpen = root.querySelector("#btnPosTickOpen");
+  const tickClear = root.querySelector("#btnPosTickClear");
+  const status = root.querySelector("#posBulkStatus")?.value || "played";
+  const tagSel = root.querySelector("#posBulkTag");
+  if (tagSel) tagSel.disabled = status !== "played";
+  if (tickAll) tickAll.disabled = visibleRows.length === 0;
+  if (tickOpen) tickOpen.disabled = openVisible.length === 0;
+  if (tickClear) tickClear.disabled = selected.length === 0;
+  if (countEl) countEl.textContent = `${selected.length} selected`;
+  const previewEl = root.querySelector("[data-pos-bulk-preview]");
+  const preview =
+    p9c()?.bulkApplyPreview?.({
+      selectedCount: selected.length,
+      status,
+      position: tagSel?.value || "",
+    }) ||
+    (selected.length ? `${selected.length} selected` : "Select fixtures to apply");
+  if (previewEl) previewEl.textContent = preview;
+  if (applyBtn) {
+    applyBtn.disabled = selected.length === 0;
+    applyBtn.title = preview;
+  }
+}
+
+function applyMatchPositionBulk(root) {
+  const rows = selectedMatchPositionRows(root);
+  if (!rows.length) return toast("Tick at least one fixture");
+  const status = root.querySelector("#posBulkStatus")?.value || "";
+  const position = root.querySelector("#posBulkTag")?.value || "";
+  if (status === "__clear__") {
+    if (
+      !confirm(
+        `Clear the match-position record for ${rows.length} selected fixture${rows.length === 1 ? "" : "s"}?\n\nThis removes Played / DNP / Unknown for those weeks after you Save. Other fixtures are unchanged.`,
+      )
+    ) {
+      return;
+    }
+    for (const row of rows) {
+      const statusSel = row.querySelector("[data-pos-status]");
+      const tagSel = row.querySelector("[data-pos-tag]");
+      const pick = row.querySelector("[data-pos-pick]");
+      if (statusSel) statusSel.value = "";
+      if (tagSel) {
+        tagSel.value = "";
+        tagSel.disabled = true;
+      }
+      if (pick) pick.checked = false;
+      placeMatchPositionRow(row);
+    }
+    markPlayerMatchPosDirty(true);
+    toast(`Cleared ${rows.length} fixture${rows.length === 1 ? "" : "s"} — click Save match positions`);
+    return;
+  }
+  if (!status) return toast("Choose an appearance");
+  const playedCheck =
+    p9c()?.validatePlayedRequiresPosition?.(status, position) ||
+    (status === "played" && !position
+      ? { ok: false, error: "Played requires a position" }
+      : { ok: true });
+  if (!playedCheck.ok) return toast(playedCheck.error || "Choose a position for Played fixtures");
+  for (const row of rows) {
+    const statusSel = row.querySelector("[data-pos-status]");
+    const tagSel = row.querySelector("[data-pos-tag]");
+    const pick = row.querySelector("[data-pos-pick]");
+    if (statusSel) statusSel.value = status;
+    if (tagSel) {
+      tagSel.disabled = status !== "played";
+      tagSel.value = status === "played" ? position : "";
+    }
+    if (pick) pick.checked = false;
+    placeMatchPositionRow(row);
+  }
+  markPlayerMatchPosDirty(true);
+  toast(`Set ${rows.length} fixture${rows.length === 1 ? "" : "s"} — click Save match positions`);
+}
+
+function bindMatchPositionBulk(root) {
+  if (!root?.querySelector("[data-pos-bulk]")) return;
+  const sync = () => syncMatchPositionBulk(root);
+  root.querySelector("#btnPosTickAll")?.addEventListener("click", () => setMatchPositionTicks(root, "all"));
+  root.querySelector("#btnPosTickOpen")?.addEventListener("click", () => setMatchPositionTicks(root, "open"));
+  root.querySelector("#btnPosTickClear")?.addEventListener("click", () => setMatchPositionTicks(root, "none"));
+  root.querySelectorAll("[data-pos-pick]").forEach((el) => el.addEventListener("change", sync));
+  root.querySelector("#posBulkStatus")?.addEventListener("change", sync);
+  root.querySelector("#btnApplyPosBulk")?.addEventListener("click", () => applyMatchPositionBulk(root));
+  root.querySelectorAll("[data-pos-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      root.querySelectorAll("[data-pos-filter]").forEach((b) => b.classList.remove("is-active"));
+      btn.classList.add("is-active");
+      applyPlayerMatchPosFilter(root);
+    });
+  });
+  sync();
 }
 
 function resetClubMatchPositions(teamId) {
@@ -16348,6 +19999,7 @@ function savePlayerMatchPositionsFromDom() {
   const team = state().teams.find((t) => t.id === player.teamId);
   const writes = [];
   let removed = 0;
+  let skippedPlayed = 0;
   document.querySelectorAll("#playerMatchPositions [data-pos-match]").forEach((row) => {
     const matchId = row.getAttribute("data-pos-match");
     const teamId = row.getAttribute("data-pos-team") || player.teamId;
@@ -16360,7 +20012,10 @@ function savePlayerMatchPositionsFromDom() {
       }
       return;
     }
-    if (status === "played" && !position) return;
+    if (status === "played" && !position) {
+      skippedPlayed += 1;
+      return;
+    }
     writes.push({
       playerId: player.id,
       matchId,
@@ -16372,9 +20027,21 @@ function savePlayerMatchPositionsFromDom() {
       source: "manual",
     });
   });
+  if (skippedPlayed && !writes.length && !removed) {
+    toast(`${skippedPlayed} Played row${skippedPlayed === 1 ? "" : "s"} need a position — nothing saved`);
+    document
+      .querySelector("#playerMatchPositions .player-match-pos__row.is-need-pos")
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
   const saved = FCDataStore.upsertPlayerMatchPositions(writes);
-  toast(`Match positions saved (${saved} set${removed ? `, ${removed} cleared` : ""})`);
+  const bits = [`${saved} set`];
+  if (removed) bits.push(`${removed} cleared`);
+  if (skippedPlayed) bits.push(`${skippedPlayed} played skipped (need position)`);
+  toast(`Match positions saved (${bits.join(", ")})`);
+  playerMatchPosDirty = false;
   renderPlayerMatchPositions();
+  renderPlayerProfileSummary(state().players.find((p) => p.id === playerId) || player);
 }
 
 function renderPlayerLineupSection() {
@@ -17041,7 +20708,72 @@ function bindPlayerRowTouchSort(tbody, persistOrder) {
 }
 
 function bindPlayers() {
-  bindPlayerRowDragSort();
+  if (playersViewMode === "squad") bindPlayerRowDragSort();
+  bindClubMatchPosBoard();
+
+  document.querySelectorAll("[data-players-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-players-view") === "squad" ? "squad" : "overview";
+      if (next === playersViewMode) return;
+      if (!confirmLeaveMatchPosWorkspace()) return;
+      if (matchPosWorkspaceDirty()) {
+        playerMatchPosDirty = false;
+        clubMatchPosDirty = false;
+      }
+      rememberPlayerFormIfDirty();
+      playersViewMode = next;
+      if (playersViewMode === "squad" && !playerTeamFilter) {
+        const teams = teamsForLeague(leagueFilter);
+        playerTeamFilter = teams[0]?.id || "";
+      }
+      renderPanel();
+    });
+  });
+
+  document.querySelectorAll("[data-players-pos-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-players-pos-filter") || "all";
+      playersPosFilter = playersPosFilter === next && next !== "all" ? "all" : next;
+      renderPanel();
+    });
+  });
+
+  document.querySelectorAll("[data-players-ig-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      playersIgGapOnly = !playersIgGapOnly;
+      renderPanel();
+    });
+  });
+
+  $("#playersOverviewClubFilter")?.addEventListener("change", (e) => {
+    playersOverviewClubFilter = e.target.value || "";
+    renderPanel();
+  });
+
+  $("#btnScrollAddPlayer")?.addEventListener("click", () => {
+    $("#playerFormCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    $("#playerName")?.focus();
+  });
+
+  document.querySelectorAll("[data-open-player-squad]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      rememberPlayerFormIfDirty();
+      const teamId = btn.getAttribute("data-open-player-squad") || "";
+      const focusId = btn.getAttribute("data-focus-player") || "";
+      if (!teamId) return;
+      playersViewMode = "squad";
+      playerTeamFilter = teamId;
+      playerSearchQuery = "";
+      playersPosFilter = "all";
+      playersIgGapOnly = false;
+      clearTmSyncState();
+      renderPanel();
+      if (focusId) {
+        const editBtn = document.querySelector(`[data-edit-player="${CSS.escape(focusId)}"]`);
+        editBtn?.click();
+      }
+    });
+  });
 
   $("#playerRosterSearch")?.addEventListener("input", (e) => {
     playerSearchQuery = e.target.value;
@@ -17188,9 +20920,17 @@ function bindPlayers() {
     if (!p) return alert("Player not found.");
     const fromName = state().teams.find((t) => t.id === fromTeamId)?.name ?? fromTeamId;
     const toName = state().teams.find((t) => t.id === toTeamId)?.name ?? toTeamId;
+    const histN =
+      typeof FCDataStore.countPlayerMatchPositionsFor === "function"
+        ? FCDataStore.countPlayerMatchPositionsFor(playerId)
+        : (state().playerMatchPositions ?? []).filter((row) => row.playerId === playerId).length;
     if (
       !confirm(
-        `Transfer ${p.name} from ${fromName} to ${toName}?\n\nThey will be removed from ${fromName}'s squad and squad depth chart.`,
+        `Transfer ${p.name} from ${fromName} to ${toName}?\n\n` +
+          `• Current club becomes ${toName}\n` +
+          `• Removed from ${fromName}'s roster and all squad depth charts\n` +
+          `• Player ID stays the same\n` +
+          `• ${histN} match-position record${histN === 1 ? "" : "s"} kept (club history not rewritten)`,
       )
     ) {
       return;
@@ -17200,7 +20940,10 @@ function bindPlayers() {
     syncToAppArrays();
     playerTransferPickId = "";
     playerTeamFilter = toTeamId;
-    toast(`${p.name} → ${toName}`);
+    toast(
+      `${p.name} → ${toName}` +
+        (r.positionRecordsKept ? ` · ${r.positionRecordsKept} position record${r.positionRecordsKept === 1 ? "" : "s"} preserved` : ""),
+    );
     renderPanel();
   });
 
@@ -17319,6 +21062,13 @@ function bindPlayers() {
     btn.addEventListener("click", () => {
       const p = state().players.find((x) => x.id === btn.getAttribute("data-edit-player"));
       if (!p) return;
+      const currentId = $("#playerEditId")?.value || "";
+      if (matchPosWorkspaceDirty() && currentId !== p.id) {
+        if (!confirm("You have unsaved match-position edits. Continue without saving?")) return;
+        playerMatchPosDirty = false;
+        clubMatchPosDirty = false;
+      }
+      if (p.teamId) playerTeamFilter = p.teamId;
       $("#playerEditId").value = p.id;
       $("#playerFormTitle").textContent = "Edit player";
       $("#playerTeam").value = p.teamId;
@@ -17356,11 +21106,27 @@ function bindPlayers() {
       if (!id || !player) return;
       const snapshot = JSON.parse(JSON.stringify(player));
       const label = stripCaptainSuffix(snapshot.name) || "Player";
+      const histN =
+        typeof FCDataStore.countPlayerMatchPositionsFor === "function"
+          ? FCDataStore.countPlayerMatchPositionsFor(id)
+          : (state().playerMatchPositions ?? []).filter((row) => row.playerId === id).length;
+      if (
+        !confirm(
+          `Remove ${label} from the active roster?\n\n` +
+            `They leave the club squad and squad depth charts.\n` +
+            (histN
+              ? `${histN} historical match-position record${histN === 1 ? "" : "s"} will be kept (not deleted).\n`
+              : "") +
+            `Match lineups are not deleted.`,
+        )
+      ) {
+        return;
+      }
       FCDataStore.removePlayer(id);
       if (playerTransferPickId === id) playerTransferPickId = "";
       syncToAppArrays();
       renderPanel();
-      toast(`${label} removed`, {
+      toast(`${label} removed${histN ? ` · ${histN} history record${histN === 1 ? "" : "s"} kept` : ""}`, {
         actionLabel: "Undo",
         ms: 7000,
         onAction: () => {
@@ -17849,12 +21615,10 @@ function bindMatchLog() {
   bindMatchLogTallyDetails();
 
   const body = $("#matchLogBody");
-  body?.addEventListener("change", (e) => {
-    const t = e.target;
-    if (!(t instanceof HTMLElement) || !t.classList.contains("ml-inxi")) return;
-    const row = t.closest(".matchlog-row");
-    if (!row) return;
-    const on = t.checked;
+  const setMatchLogRowXi = (row, on) => {
+    const box = row?.querySelector(".ml-inxi");
+    if (!box) return;
+    box.checked = on;
     row.querySelectorAll(".ml-pos, .ml-mins, .ml-yc, .ml-rc").forEach((el) => {
       el.disabled = !on;
     });
@@ -17862,6 +21626,34 @@ function bindMatchLog() {
       const pos = row.querySelector(".ml-pos");
       if (pos) pos.value = "";
     }
+  };
+
+  body?.addEventListener("change", (e) => {
+    const t = e.target;
+    if (!(t instanceof HTMLElement) || !t.classList.contains("ml-inxi")) return;
+    const row = t.closest(".matchlog-row");
+    if (!row) return;
+    setMatchLogRowXi(row, t.checked);
+  });
+
+  $("#btnMatchLogClearXi")?.addEventListener("click", () => {
+    body?.querySelectorAll(".matchlog-row").forEach((row) => setMatchLogRowXi(row, false));
+    toast("Cleared XI ticks");
+  });
+
+  $("#btnMatchLogFillPos")?.addEventListener("click", () => {
+    let filled = 0;
+    for (const row of body?.querySelectorAll(".matchlog-row") ?? []) {
+      if (!row.querySelector(".ml-inxi")?.checked) continue;
+      const pos = row.querySelector(".ml-pos");
+      if (!pos || pos.value.trim()) continue;
+      const p = state().players.find((x) => x.id === row.getAttribute("data-player-id"));
+      const tag = String(p?.role || p?.pos || "").trim().toUpperCase();
+      if (!tag) continue;
+      pos.value = tag;
+      filled += 1;
+    }
+    toast(filled ? `Filled ${filled} empty Pos` : "No empty Pos on checked XI");
   });
 
   $("#btnSaveMatchLog")?.addEventListener("click", () => {
@@ -17936,9 +21728,17 @@ function bindMatchLog() {
       away: match.lineups?.away ?? [],
       [side]: next,
     };
-    FCDataStore.upsertMatch({ ...match, lineups });
+    const saved = { ...match, lineups };
+    FCDataStore.upsertMatch(saved);
+    const posN = seedMatchPositionsFromSavedLineups(saved);
     syncToAppArrays();
-    toast(`Match log saved · MW ${week}`);
+    const posBit =
+      posN > 0
+        ? ` · ${posN} position${posN === 1 ? "" : "s"} seeded`
+        : posN < 0
+          ? ` · ${-posN} stale lineup position${-posN === 1 ? "" : "s"} cleared`
+          : "";
+    toast(`Match log saved · MW ${week}${posBit}`);
     renderPanel();
   });
 }
@@ -19063,11 +22863,12 @@ function bindAdminUrlInputTitles() {
 function finishBoot() {
   setSeedLoading(false);
   try {
+    // Drop lineup seeds left after optional XI was empty/cleared, then seed from current XIs.
+    if (typeof FCDataStore.clearOrphanLineupMatchPositions === "function") {
+      FCDataStore.clearOrphanLineupMatchPositions();
+    }
     if (typeof FCDataStore.seedPlayerMatchPositionsFromLineups === "function") {
       FCDataStore.seedPlayerMatchPositionsFromLineups();
-    }
-    if (typeof FCDataStore.clearAllMatchLineups === "function") {
-      FCDataStore.clearAllMatchLineups();
     }
   } catch (err) {
     console.warn("Match position seed skipped", err);
@@ -19076,7 +22877,7 @@ function finishBoot() {
   bindAdminNavScroll();
   bindAdminUrlInputTitles();
   window.addEventListener("beforeunload", (e) => {
-    if (!leagueFormDirty) return;
+    if (!leagueFormDirty && !matchPosWorkspaceDirty()) return;
     e.preventDefault();
     e.returnValue = "";
   });

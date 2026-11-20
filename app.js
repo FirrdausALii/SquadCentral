@@ -5724,41 +5724,129 @@ function playerMatchPositionRows() {
   return Array.isArray(list) ? list : [];
 }
 
-function playerHasMatchPositionRecords(p) {
+function playerMatchPositionRowsForPlayer(playerId, opts = {}) {
+  if (typeof FCDataStore?.getPlayerMatchPositionsForPlayer === "function") {
+    return FCDataStore.getPlayerMatchPositionsForPlayer(playerId, opts);
+  }
+  const id = String(playerId ?? "").trim();
+  const clubId = String(opts.teamId ?? "").trim();
+  return playerMatchPositionRows().filter((row) => {
+    if (!row || row.playerId !== id) return false;
+    if (clubId && String(row.teamId ?? "").trim() !== clubId) return false;
+    return true;
+  });
+}
+
+function isPlayedMatchPositionRow(row, playerId) {
+  if (!row || row.playerId !== playerId) return false;
+  if (row.status !== "played") return false;
+  return Boolean(String(row.position ?? "").trim());
+}
+
+/** Any tracking row exists (played, dnp, or unknown). */
+function playerHasAnyMatchPositionRecords(p) {
   const id = p?.id;
   if (!id) return false;
-  return playerMatchPositionRows().some((row) => row.playerId === id);
+  return playerMatchPositionRowsForPlayer(id).length > 0;
+}
+
+/** At least one valid played appearance with a position tag. */
+function playerHasPlayedPositionRecords(p) {
+  const id = p?.id;
+  if (!id) return false;
+  return playerMatchPositionRowsForPlayer(id).some((row) => isPlayedMatchPositionRow(row, id));
+}
+
+/**
+ * Gate for recorded-position path. DNP/unknown alone must not suppress lineup fallback.
+ * Prefer playerHasPlayedPositionRecords / playerHasAnyMatchPositionRecords for new callers.
+ */
+function playerHasMatchPositionRecords(p) {
+  return playerHasPlayedPositionRecords(p);
 }
 
 /** Played weeks from the Players-tab match positions (oldest → newest). */
-function playerRecordedPositionStarts(p, leagueId) {
+function playerRecordedPositionStarts(p, leagueId, opts = {}) {
+  const clubId = String(opts.teamId ?? "").trim();
   const starts = [];
-  for (const row of playerMatchPositionRows()) {
-    if (row.playerId !== p?.id || row.status !== "played") continue;
-    const tag = String(row.position ?? "").trim().toUpperCase();
-    if (!tag) continue;
+  const seenMatches = new Set();
+  for (const row of playerMatchPositionRowsForPlayer(p?.id, clubId ? { teamId: clubId } : {})) {
+    if (!isPlayedMatchPositionRow(row, p?.id)) continue;
+    if (seenMatches.has(row.matchId)) continue;
     const match = (MATCHES ?? []).find((m) => m.id === row.matchId);
     if (!match || (leagueId && match.leagueId !== leagueId)) continue;
+    seenMatches.add(row.matchId);
+    const tag = String(row.position ?? "").trim().toUpperCase();
     const week = parseMatchweekNumber(match.matchday);
-    starts.push({ week: week > 0 ? week : 0, tag });
+    starts.push({
+      week: week > 0 ? week : 0,
+      tag,
+      teamId: String(row.teamId ?? "").trim(),
+      matchId: row.matchId,
+    });
   }
   starts.sort((a, b) => a.week - b.week || a.tag.localeCompare(b.tag));
   return starts;
 }
 
-/** Apps from saved match positions. Null when this player has no records yet. */
+/**
+ * Appearances / positions grouped by historical club (from playerMatchPositions.teamId).
+ * Does not invent transfer dates — only clubs evidenced by records.
+ */
+function playerPositionHistoryByClub(p, leagueId) {
+  const byClub = new Map();
+  const seen = new Set();
+  for (const row of playerMatchPositionRowsForPlayer(p?.id)) {
+    if (!isPlayedMatchPositionRow(row, p?.id)) continue;
+    const match = (MATCHES ?? []).find((m) => m.id === row.matchId);
+    if (!match || (leagueId && match.leagueId !== leagueId)) continue;
+    const key = `${row.playerId}__${row.matchId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const teamId = String(row.teamId ?? "").trim();
+    const clubKey = teamId || "__unknown__";
+    if (!byClub.has(clubKey)) {
+      byClub.set(clubKey, { teamId, apps: 0, positions: {} });
+    }
+    const bucket = byClub.get(clubKey);
+    bucket.apps += 1;
+    const tag = String(row.position ?? "").trim().toUpperCase();
+    if (tag) bucket.positions[tag] = (bucket.positions[tag] || 0) + 1;
+  }
+  return [...byClub.values()]
+    .map((b) => {
+      const team = b.teamId ? teamById?.get?.(b.teamId) || (TEAMS ?? []).find((t) => t.id === b.teamId) : null;
+      const posList = Object.entries(b.positions)
+        .sort((a, c) => c[1] - a[1] || a[0].localeCompare(c[0]))
+        .map(([tag, n]) => `${tag} ${n}`);
+      return {
+        teamId: b.teamId,
+        teamName: team?.name || (b.teamId ? b.teamId : "Unknown club"),
+        isCurrent: Boolean(b.teamId && p?.teamId && b.teamId === p.teamId),
+        apps: b.apps,
+        positionsSummary: posList.join(" · "),
+        positions: b.positions,
+      };
+    })
+    .sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent) || b.apps - a.apps || a.teamName.localeCompare(b.teamName));
+}
+
+/** Apps from saved match positions. Null when this player has no valid played records yet. */
 function playerRecordedApps(p, leagueId) {
-  if (!playerHasMatchPositionRecords(p)) return null;
+  if (!playerHasPlayedPositionRecords(p)) return null;
   const published = publishedMatchweekForLeague(leagueId);
   const decided = new Set(["FT", "AET", "PEN", "AWD", "LIVE"]);
+  const seenMatches = new Set();
   let n = 0;
-  for (const row of playerMatchPositionRows()) {
-    if (row.playerId !== p.id || row.status !== "played") continue;
+  for (const row of playerMatchPositionRowsForPlayer(p.id)) {
+    if (!isPlayedMatchPositionRow(row, p.id)) continue;
+    if (seenMatches.has(row.matchId)) continue;
     const match = (MATCHES ?? []).find((m) => m.id === row.matchId);
     if (!match || (leagueId && match.leagueId !== leagueId)) continue;
     if (!decided.has(effectiveMatchStatus(match))) continue;
     const week = parseMatchweekNumber(match.matchday);
     if (published > 0 && week > 0 && week > published) continue;
+    seenMatches.add(row.matchId);
     n += 1;
   }
   return n;
@@ -5811,7 +5899,7 @@ function formatLineupStarts(n) {
  */
 function playerLineupPositionStarts(p, leagueId) {
   if (!p) return [];
-  if (playerHasMatchPositionRecords(p)) return playerRecordedPositionStarts(p, leagueId);
+  if (playerHasPlayedPositionRecords(p)) return playerRecordedPositionStarts(p, leagueId);
   if (!p.teamId || !leagueId || isWorldCupLeague(leagueId)) return [];
   const endWeek = positionTrailEndWeekForLeague(leagueId);
   if (!(endWeek > 0)) return [];
@@ -6020,9 +6108,27 @@ function renderPlayerPositionLog(p, leagueId) {
       </div>`
     : "";
 
+  const clubHistory = playerPositionHistoryByClub(p, leagueId);
+  const clubHtml =
+    clubHistory.length > 1
+      ? `<div class="squad-profile-club-history" aria-label="Appearances by club">
+        <p class="squad-profile-pos-trail__sub">By club (from match positions — no transfer dates)</p>
+        <ul class="squad-profile-club-history__list">
+          ${clubHistory
+            .map((c) => {
+              const cur = c.isCurrent ? ` <span class="squad-profile-club-history__current">current</span>` : "";
+              const pos = c.positionsSummary ? ` · ${escapeHtml(c.positionsSummary)}` : "";
+              return `<li><strong>${escapeHtml(c.teamName)}</strong>${cur} — ${c.apps} app${c.apps === 1 ? "" : "s"}${pos}</li>`;
+            })
+            .join("")}
+        </ul>
+      </div>`
+      : "";
+
   return `<div class="squad-profile-pos-trail">
     ${fotmobHtml}
     ${recentHtml}
+    ${clubHtml}
   </div>`;
 }
 
@@ -9756,8 +9862,10 @@ function viewerPitchRowRole(rowIndex, rowCount, row) {
     return rowIndex >= rowCount - 2 ? "am-pair" : "dm-pair";
   }
   if (n === 3) {
-    if (last || wideAttack) return "front-3";
+    if (last) return "front-3";
     if (firstOut) return "back-3";
+    // Mid-band wing three (e.g. 3-3-2-2 LM–CM–RM): sit wider than compact cm-3.
+    if (wideAttack) return "wing-mid-3";
     if (rowIndex === rowCount - 2) return "am-3";
     return "cm-3";
   }
@@ -9774,6 +9882,8 @@ const VIEWER_PITCH_LANES = {
   "am-pair": [28, 72],
   "back-3": [18, 82],
   "cm-3": [26, 74],
+  /** Wide LM/RM mid band — same outer lanes as mid-4 (3-4-3 LM/RM). */
+  "wing-mid-3": [11, 89],
   "am-3": [14, 86],
   "front-3": [12, 88],
   "back-4": [12, 88],
@@ -9781,6 +9891,22 @@ const VIEWER_PITCH_LANES = {
   "back-5": [10, 90],
   "mid-5": [10, 90],
 };
+
+/** Formation-specific lane overrides (viewer pitch). Keys are normalized "3-3-2-2". */
+const FORMATION_VIEWER_LANE_OVERRIDES = {
+  // 3-3-2-2 mid three: LM/RM use the same width as 3-4-3 wing mids (mid-4 outers).
+  "3-3-2-2": {
+    "cm-3": [11, 89],
+    "wing-mid-3": [11, 89],
+  },
+};
+
+function normalizeFormationLayoutKey(formation) {
+  return String(formation ?? "")
+    .trim()
+    .replace(/\s+/g, "")
+    .replace(/[–—]/g, "-");
+}
 
 function viewerKitFromTeam(teamId, isGk = false) {
   const team = teamById.get(teamId);
@@ -9883,20 +10009,25 @@ function renderLineupMatchInfoHtml(m, ht, at, leagueId) {
   </section>`;
 }
 
-/** Public Match Center pitch — formation-aware width, compact vertical stack. */
-function viewerPitchTokenPercents(rowIndex, rowCount, colIndex, colCount, row, player) {
-  const manual = manualPitchTokenPoint(player);
-  if (manual) return manual;
+/**
+ * Public Match Center pitch — formation-aware width, compact vertical stack.
+ * Formation lanes own placement. Imported TM left/top are kept on the slot for
+ * admin/reference, but must not freeze a compact screenshot and ignore Custom
+ * formation width (e.g. wide LM/RM in 3-3-2-2).
+ */
+function viewerPitchTokenPercents(rowIndex, rowCount, colIndex, colCount, row, player, formation) {
   const rows = Math.max(1, Number(rowCount) || 1);
   const cols = Math.max(1, Number(colCount) || 1);
   const r = Math.max(0, Number(rowIndex) || 0);
   const c = Math.min(cols - 1, Math.max(0, Number(colIndex) || 0));
   const role = viewerPitchRowRole(r, rows, row);
-  const band = VIEWER_PITCH_LANES[role] || VIEWER_PITCH_LANES["cm-3"];
+  const formKey = normalizeFormationLayoutKey(formation);
+  const override = formKey ? FORMATION_VIEWER_LANE_OVERRIDES[formKey]?.[role] : null;
+  const band = override || VIEWER_PITCH_LANES[role] || VIEWER_PITCH_LANES["cm-3"];
   const lanes = distributePitchLanes(cols, band[0], band[1]);
   const top = rows > 1 ? 87 - (r / (rows - 1)) * 74 : 50;
   return {
-    left: clampPitchPercent(lanes[c], 8, 92),
+    left: clampPitchPercent(lanes[c], 6, 94),
     top: clampPitchPercent(top, 12, 88),
   };
 }
@@ -9930,7 +10061,7 @@ function renderPitchSideHtml(teamName, formation, lineup, side, showFormation = 
         .map((p, c) => {
           const { left, top } =
             layout === "viewer"
-              ? viewerPitchTokenPercents(r, rowCount, c, row.length, row, p)
+              ? viewerPitchTokenPercents(r, rowCount, c, row.length, row, p, formation)
               : pitchTokenPercents(r, rowCount, c, row.length);
           const isGk = isGkRow || String(p.tag ?? "").toUpperCase() === "GK";
           const fullName = formatLineupDisplayName(p.name, p.captain);

@@ -14,6 +14,12 @@
 
   let state = null;
   let seedSnapshot = null;
+  /** Lazy in-memory indexes for playerMatchPositions (never persisted). */
+  let playerMatchPositionIndex = null;
+  let lastSaveError = null;
+  /** Conservative soft thresholds — not claimed as exact browser quotas. */
+  const STORAGE_WARN_BYTES = Math.floor(2.5 * 1024 * 1024);
+  const STORAGE_HIGH_BYTES = Math.floor(4 * 1024 * 1024);
 
   function clone(v) {
     return JSON.parse(JSON.stringify(v));
@@ -250,9 +256,792 @@
     }
   }
 
+  function invalidatePlayerMatchPositionIndex() {
+    playerMatchPositionIndex = null;
+  }
+
+  function positionRecordKey(row) {
+    if (!row) return "";
+    const id = String(row.id ?? "").trim();
+    if (id) return id;
+    const playerId = String(row.playerId ?? "").trim();
+    const matchId = String(row.matchId ?? "").trim();
+    return playerId && matchId ? playerMatchPositionId(playerId, matchId) : "";
+  }
+
+  function ensurePlayerMatchPositionIndex() {
+    if (playerMatchPositionIndex) return playerMatchPositionIndex;
+    const byPlayer = new Map();
+    const byMatch = new Map();
+    const byPlayerTeam = new Map();
+    const byPlayerMatch = new Map();
+    const rows = ensurePlayerMatchPositions();
+    for (const row of rows) {
+      const playerId = String(row?.playerId ?? "").trim();
+      const matchId = String(row?.matchId ?? "").trim();
+      const teamId = String(row?.teamId ?? "").trim();
+      const key = positionRecordKey(row);
+      if (playerId) {
+        if (!byPlayer.has(playerId)) byPlayer.set(playerId, []);
+        byPlayer.get(playerId).push(row);
+      }
+      if (matchId) {
+        if (!byMatch.has(matchId)) byMatch.set(matchId, []);
+        byMatch.get(matchId).push(row);
+      }
+      if (playerId) {
+        const pt = `${playerId}__${teamId}`;
+        if (!byPlayerTeam.has(pt)) byPlayerTeam.set(pt, []);
+        byPlayerTeam.get(pt).push(row);
+      }
+      if (playerId && matchId) {
+        const pm = `${playerId}__${matchId}`;
+        if (!byPlayerMatch.has(pm)) byPlayerMatch.set(pm, []);
+        byPlayerMatch.get(pm).push(row);
+      }
+      if (key && !byPlayerMatch.has(key) && playerId && matchId) {
+        /* key may equal player__match already */
+      }
+    }
+    playerMatchPositionIndex = {
+      byPlayer,
+      byMatch,
+      byPlayerTeam,
+      byPlayerMatch,
+      count: rows.length,
+      builtAt: Date.now(),
+    };
+    return playerMatchPositionIndex;
+  }
+
+  function getPlayerMatchPositionsForPlayer(playerId, opts = {}) {
+    const id = String(playerId ?? "").trim();
+    if (!id) return [];
+    const idx = ensurePlayerMatchPositionIndex();
+    const teamId = String(opts.teamId ?? "").trim();
+    if (teamId) return (idx.byPlayerTeam.get(`${id}__${teamId}`) || []).slice();
+    return (idx.byPlayer.get(id) || []).slice();
+  }
+
+  function getPlayerMatchPositionsForMatch(matchId) {
+    const id = String(matchId ?? "").trim();
+    if (!id) return [];
+    return (ensurePlayerMatchPositionIndex().byMatch.get(id) || []).slice();
+  }
+
+  /**
+   * Club-scoped played position counts using the in-memory index.
+   * Same rules as SquadDepth.buildPositionCountsFromRecords for a single player.
+   */
+  function buildIndexedPositionCountsForPlayer(playerId, teamId) {
+    const id = String(playerId ?? "").trim();
+    const clubId = String(teamId ?? "").trim();
+    const counts = {};
+    const seen = new Set();
+    const idx = ensurePlayerMatchPositionIndex();
+    const rows = clubId ? idx.byPlayerTeam.get(`${id}__${clubId}`) || [] : idx.byPlayer.get(id) || [];
+    for (const row of rows) {
+      if (!row || String(row.status ?? "").toLowerCase() !== "played") continue;
+      const tag = String(row.position ?? "").trim().toUpperCase();
+      if (!tag) continue;
+      const matchId = String(row.matchId ?? "").trim();
+      const dedupe = `${id}__${matchId || seen.size}`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      counts[tag] = (counts[tag] || 0) + 1;
+    }
+    return counts;
+  }
+
+  function estimateSerializedStateBytes(target = state) {
+    if (!target) return 0;
+    try {
+      return JSON.stringify(target).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  function getStorageSafetyStatus(opts = {}) {
+    const bytes = opts.bytes != null ? Number(opts.bytes) : estimateSerializedStateBytes();
+    const warnAt = opts.warnAt ?? STORAGE_WARN_BYTES;
+    const highAt = opts.highAt ?? STORAGE_HIGH_BYTES;
+    let level = "ok";
+    if (bytes >= highAt) level = "high";
+    else if (bytes >= warnAt) level = "warn";
+    return {
+      bytes,
+      kb: Math.round(bytes / 102.4) / 10,
+      mb: Math.round((bytes / (1024 * 1024)) * 100) / 100,
+      warnAt,
+      highAt,
+      level,
+      lastSaveError,
+      message:
+        level === "high"
+          ? "Local dataset is large — export a backup before major edits. Browser quotas vary; this is not an exact free-space reading."
+          : level === "warn"
+            ? "Local dataset is growing — export data.json periodically."
+            : "Local storage size looks comfortable (estimate only).",
+    };
+  }
+
   function save() {
-    if (!state) return;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    if (!state) return { ok: false, error: "no_state" };
+    invalidatePlayerMatchPositionIndex();
+    try {
+      const json = JSON.stringify(state);
+      localStorage.setItem(STORAGE_KEY, json);
+      lastSaveError = null;
+      return { ok: true, bytes: json.length };
+    } catch (err) {
+      lastSaveError = {
+        at: new Date().toISOString(),
+        name: err?.name || "Error",
+        message: String(err?.message || err),
+      };
+      return { ok: false, error: lastSaveError };
+    }
+  }
+
+  function getLastSaveError() {
+    return lastSaveError;
+  }
+
+  function comparePlayerMatchPositionSets(localList, publishedList) {
+    const local = Array.isArray(localList) ? localList : [];
+    const published = Array.isArray(publishedList) ? publishedList : [];
+    const localMap = new Map();
+    const publishedMap = new Map();
+    for (const row of local) {
+      const key = positionRecordKey(row);
+      if (key) localMap.set(key, row);
+    }
+    for (const row of published) {
+      const key = positionRecordKey(row);
+      if (key) publishedMap.set(key, row);
+    }
+    const localOnly = [];
+    const publishedOnly = [];
+    const valueDiffs = [];
+    let shared = 0;
+    for (const [key, row] of localMap) {
+      if (!publishedMap.has(key)) localOnly.push(key);
+      else {
+        shared += 1;
+        const other = publishedMap.get(key);
+        if (
+          String(row.position ?? "") !== String(other.position ?? "") ||
+          String(row.status ?? "") !== String(other.status ?? "") ||
+          String(row.teamId ?? "") !== String(other.teamId ?? "") ||
+          String(row.source ?? "") !== String(other.source ?? "") ||
+          String(row.notes ?? "") !== String(other.notes ?? "")
+        ) {
+          valueDiffs.push({
+            id: key,
+            local: {
+              position: row.position,
+              status: row.status,
+              teamId: row.teamId,
+              source: row.source,
+            },
+            published: {
+              position: other.position,
+              status: other.status,
+              teamId: other.teamId,
+              source: other.source,
+            },
+          });
+        }
+      }
+    }
+    for (const key of publishedMap.keys()) {
+      if (!localMap.has(key)) publishedOnly.push(key);
+    }
+    return {
+      localCount: local.length,
+      publishedCount: published.length,
+      localUnique: localMap.size,
+      publishedUnique: publishedMap.size,
+      shared,
+      localOnlyCount: localOnly.length,
+      publishedOnlyCount: publishedOnly.length,
+      valueDiffCount: valueDiffs.length,
+      localOnlySample: localOnly.slice(0, 25),
+      publishedOnlySample: publishedOnly.slice(0, 25),
+      valueDiffSample: valueDiffs.slice(0, 15),
+    };
+  }
+
+  function formatRevisionLabel(rev) {
+    const n = Number(rev);
+    if (!Number.isFinite(n) || n <= 0) return "unknown";
+    try {
+      return new Date(n).toISOString();
+    } catch {
+      return String(rev);
+    }
+  }
+
+  /**
+   * Phase 8.2 read-only dataset reconciliation preview (local vs published).
+   * Never mutates localStorage, data.json, or Firebase.
+   */
+  function buildDatasetReconciliationPreview(localState, publishedState, opts = {}) {
+    const api = typeof globalThis !== "undefined" ? globalThis.Phase82Reconciliation : null;
+    if (!api || typeof api.buildDatasetReconciliationPreview !== "function") {
+      throw new Error("Phase82Reconciliation library not loaded");
+    }
+    return api.buildDatasetReconciliationPreview(localState || state, publishedState, opts);
+  }
+
+  async function buildDatasetReconciliationAgainstDataJson(opts = {}) {
+    const local = opts.localState || state;
+    let published = opts.publishedState || opts.dataJson || null;
+    if (!published) {
+      published = await fetchPublishedDataFromJson();
+    }
+    // Deep-clone inputs so preview work cannot mutate live state / fetched objects.
+    const localCopy = JSON.parse(JSON.stringify(local || {}));
+    const publishedCopy = JSON.parse(JSON.stringify(published || {}));
+    const preview = buildDatasetReconciliationPreview(localCopy, publishedCopy, {
+      capturedAt: opts.capturedAt || new Date().toISOString(),
+    });
+    return preview;
+  }
+
+  function phase83aApi() {
+    const api = typeof globalThis !== "undefined" ? globalThis.Phase83aMatchRecovery : null;
+    if (!api || typeof api.buildMatchRecoveryPreview !== "function") {
+      throw new Error("Phase83aMatchRecovery library not loaded");
+    }
+    return api;
+  }
+
+  function phase83bApi() {
+    const api = typeof globalThis !== "undefined" ? globalThis.Phase83bProvenanceAudit : null;
+    if (!api || typeof api.buildProvenanceAudit !== "function") {
+      throw new Error("Phase83bProvenanceAudit library not loaded");
+    }
+    return api;
+  }
+
+  function phase83cApi() {
+    const api = typeof globalThis !== "undefined" ? globalThis.Phase83cSourceConflictResolution : null;
+    if (!api || typeof api.buildSourceConflictResolutionPreview !== "function") {
+      throw new Error("Phase83cSourceConflictResolution library not loaded");
+    }
+    return api;
+  }
+
+  /** Phase 8.3C read-only source conflict resolution preview. */
+  async function buildSourceConflictResolutionPreviewAgainstDataJson(opts = {}) {
+    const api = phase83cApi();
+    const local = opts.localState || state;
+    let published = opts.publishedState || opts.dataJson || null;
+    if (!published) published = await fetchPublishedDataFromJson();
+    const localCopy = JSON.parse(JSON.stringify(local || {}));
+    const publishedCopy = JSON.parse(JSON.stringify(published || {}));
+    return api.buildSourceConflictResolutionPreview(localCopy, publishedCopy, {
+      capturedAt: opts.capturedAt || new Date().toISOString(),
+      localSourceName: opts.localSourceName || "fc_data_v1",
+    });
+  }
+
+  /**
+   * Phase 8.3C apply: source lineup→manual only.
+   * Requires backupAck + confirmed. Never writes Firebase/data.json.
+   * Does not bump revision solely for appearance — touchRevision still runs on successful save
+   * (normal Admin save behaviour); backup preserves pre-apply revision for rollback.
+   */
+  async function applySelectedSourceConflictResolutions(opts = {}) {
+    const api = phase83cApi();
+    const {
+      selectedIds = [],
+      backupAck = false,
+      confirmed = false,
+      previewFingerprint = null,
+      datasetFingerprintAtPreview = null,
+      backupMeta = null,
+      dryRun = false,
+      publishedState = null,
+    } = opts;
+
+    let published = publishedState || opts.dataJson || null;
+    if (!published) published = await fetchPublishedDataFromJson();
+
+    const beforeClone = clone(state);
+    const operationId = opts.operationId || `source-resolve-${Date.now()}`;
+    const at = new Date().toISOString();
+
+    const result = api.applySourceConflictResolutions(state, published, {
+      selectedIds,
+      backupAck,
+      confirmed,
+      previewFingerprint,
+      datasetFingerprintAtPreview,
+      dryRun,
+      operationId,
+      at,
+    });
+    if (!result.ok) return result;
+    if (dryRun) return result;
+
+    const prevState = state;
+    state = result.nextState;
+    invalidatePlayerMatchPositionIndex();
+    touchRevision();
+    const saved = save();
+    if (!saved.ok) {
+      state = prevState;
+      invalidatePlayerMatchPositionIndex();
+      return {
+        ok: false,
+        error: "save_failed",
+        message: saved.error?.message || "localStorage save failed — local dataset rolled back",
+        operationId,
+        at,
+        backupMeta,
+      };
+    }
+
+    const verification = api.verifySourceConflictResolutions(
+      beforeClone,
+      state,
+      result.updated.map((u) => u.id),
+      published,
+    );
+
+    const log = api.buildSourceConflictResolutionLog({
+      operationId,
+      at,
+      backupFilename: backupMeta?.filename || null,
+      backupChecksum: backupMeta?.checksum || null,
+      backupRevisionPreserved: backupMeta?.revisionPreserved ?? true,
+      localRevisionBefore: beforeClone.dataRevision ?? null,
+      previewFingerprint,
+      selected: selectedIds,
+      updated: result.updated,
+      skipped: result.skipped,
+      verification,
+    });
+
+    return {
+      ok: verification.ok,
+      operationId,
+      at,
+      updated: result.updated,
+      skipped: result.skipped,
+      before: result.before,
+      after: {
+        revision: state.dataRevision ?? null,
+        positions: (state.playerMatchPositions || []).length,
+        matches: (state.matches || []).length,
+      },
+      verification,
+      log,
+      error: verification.ok ? null : "verification_failed",
+      publishedUnchanged: true,
+      firebaseWrite: false,
+    };
+  }
+
+  /**
+   * Phase 8.3B read-only provenance/conflict audit. Uses isolated clones only.
+   */
+  async function buildProvenanceAuditAgainstDataJson(opts = {}) {
+    const api = phase83bApi();
+    const local = opts.localState || state;
+    let published = opts.publishedState || opts.dataJson || null;
+    if (!published) published = await fetchPublishedDataFromJson();
+    const localCopy = JSON.parse(JSON.stringify(local || {}));
+    const publishedCopy = JSON.parse(JSON.stringify(published || {}));
+    return api.buildProvenanceAudit(localCopy, publishedCopy, {
+      capturedAt: opts.capturedAt || new Date().toISOString(),
+      localSourceName: opts.localSourceName || "fc_data_v1",
+      artifactIndex: opts.artifactIndex || [],
+      phase82LocalMatchIds: opts.phase82LocalMatchIds || [],
+      phase82LocalPositionIds: opts.phase82LocalPositionIds || new Set(),
+      gitMatchIds: opts.gitMatchIds || [],
+      phase83aRecoveryLogFound: Boolean(opts.phase83aRecoveryLogFound),
+    });
+  }
+
+  /**
+   * Phase 8.3A — read-only match recovery preview (matches only).
+   * Uses isolated clones; never mutates localStorage / data.json / Firebase.
+   */
+  async function buildMatchRecoveryPreviewAgainstDataJson(opts = {}) {
+    const api = phase83aApi();
+    const local = opts.localState || state;
+    let published = opts.publishedState || opts.dataJson || null;
+    if (!published) published = await fetchPublishedDataFromJson();
+    const localCopy = JSON.parse(JSON.stringify(local || {}));
+    const publishedCopy = JSON.parse(JSON.stringify(published || {}));
+    return api.buildMatchRecoveryPreview(localCopy, publishedCopy, {
+      capturedAt: opts.capturedAt || new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Exact local backup for match recovery. Does not mutate live state or bump dataRevision.
+   */
+  function exportExactLocalBackupForRecovery(opts = {}) {
+    const api = phase83aApi();
+    if (!state) throw new Error("No local state to export");
+    const exportedAt = new Date().toISOString();
+    const payload = clone(state);
+    // Preserve exact revision — never substitute Date.now() for an existing revision.
+    if (state.dataRevision != null) payload.dataRevision = state.dataRevision;
+    const kind = opts.kind || "fc_data_v1-match-recovery-backup";
+    const jsonBody = JSON.stringify(payload);
+    const checksum = api.simpleChecksum(jsonBody);
+    payload._backupMeta = {
+      kind,
+      phase: "8.3A",
+      exportedAt,
+      sourceRevision: state.dataRevision ?? null,
+      revisionPreserved: true,
+      playerCount: (state.players || []).length,
+      matchCount: (state.matches || []).length,
+      teamCount: (state.teams || []).length,
+      positionCount: (state.playerMatchPositions || []).length,
+      checksum,
+      storageBytes: estimateSerializedStateBytes(state),
+      fingerprint: api.datasetFingerprint(state),
+    };
+    const json = JSON.stringify(payload, null, 2);
+    const parsed = JSON.parse(json);
+    const check = validateImportPayload(parsed);
+    if (!check.ok) throw new Error(`Backup validation failed: ${check.errors.join("; ")}`);
+    const expected = {
+      players: (state.players || []).length,
+      matches: (state.matches || []).length,
+      teams: (state.teams || []).length,
+      positions: (state.playerMatchPositions || []).length,
+      revision: state.dataRevision ?? null,
+    };
+    if (
+      check.preview.players !== expected.players ||
+      check.preview.matches !== expected.matches ||
+      check.preview.teams !== expected.teams ||
+      check.preview.playerMatchPositions !== expected.positions
+    ) {
+      throw new Error("Backup counts do not match live local dataset");
+    }
+    // Confirm live state untouched (no revision bump from backup alone).
+    return {
+      json,
+      meta: payload._backupMeta,
+      preview: check.preview,
+      filename: opts.filename || `fc_data_v1-match-recovery-backup-${exportedAt.replace(/[:.]/g, "-")}.json`,
+      checksum,
+      liveRevisionUnchanged: true,
+    };
+  }
+
+  /**
+   * Apply selected published-only matches into local state.
+   * Requires backupAck + confirmed. Never writes Firebase or data.json.
+   * Never modifies playerMatchPositions / players / teams.
+   */
+  async function applySelectedMatchRecovery(opts = {}) {
+    const api = phase83aApi();
+    const {
+      selectedIds = [],
+      backupAck = false,
+      confirmed = false,
+      previewFingerprint = null,
+      backupMeta = null,
+      dryRun = false,
+      publishedState = null,
+    } = opts;
+
+    let published = publishedState || opts.dataJson || null;
+    if (!published) published = await fetchPublishedDataFromJson();
+
+    const beforeClone = clone(state);
+    const operationId = opts.operationId || `match-recovery-${Date.now()}`;
+    const at = new Date().toISOString();
+
+    const result = api.applyMatchCatalogRecovery(state, published, {
+      selectedIds,
+      backupAck,
+      confirmed,
+      previewFingerprint,
+      dryRun,
+      operationId,
+      at,
+    });
+
+    if (!result.ok) return result;
+    if (dryRun) return result;
+
+    const prevState = state;
+    state = result.nextState;
+    for (const id of result.restored || []) untombstone("matches", id);
+    touchRevision();
+    const saved = save();
+    if (!saved.ok) {
+      state = prevState;
+      invalidatePlayerMatchPositionIndex();
+      return {
+        ok: false,
+        error: "save_failed",
+        message: saved.error?.message || "localStorage save failed — local dataset rolled back",
+        operationId,
+        at,
+        backupMeta,
+      };
+    }
+
+    const verification = api.verifyMatchCatalogRecovery(
+      beforeClone,
+      state,
+      result.restored,
+      published,
+    );
+
+    const log = api.buildMatchRecoveryLog({
+      operationId,
+      at,
+      publishedRevision: published?.dataRevision ?? null,
+      publishedChecksum: api.simpleChecksum(
+        JSON.stringify({
+          rev: published?.dataRevision,
+          matchIds: (published?.matches || []).map((m) => m.id).sort(),
+        }),
+      ),
+      localRevisionBefore: beforeClone.dataRevision ?? null,
+      localChecksumBefore: api.simpleChecksum(JSON.stringify(beforeClone)),
+      before: result.before,
+      after: {
+        revision: state.dataRevision ?? null,
+        matches: (state.matches || []).length,
+        players: (state.players || []).length,
+        teams: (state.teams || []).length,
+        positions: (state.playerMatchPositions || []).length,
+      },
+      selected: selectedIds,
+      restored: result.restored,
+      skipped: result.skipped,
+      backupFilename: backupMeta?.filename || null,
+      backupChecksum: backupMeta?.checksum || null,
+      backupRevisionPreserved: backupMeta?.revisionPreserved ?? true,
+      verification,
+    });
+
+    return {
+      ok: verification.ok,
+      operationId,
+      at,
+      restored: result.restored,
+      skipped: result.skipped,
+      before: result.before,
+      after: log.localAfter,
+      verification,
+      log,
+      error: verification.ok ? null : "verification_failed",
+      publishedUnchanged: true,
+      firebaseWrite: false,
+    };
+  }
+
+  /**
+   * Read-only publish/sync status. Never writes Firebase or local data.
+   */
+  async function buildPublishSyncStatus(opts = {}) {
+    const local = opts.localState || state;
+    const localRev = local?.dataRevision ?? 0;
+    const localPos = (local?.playerMatchPositions || []).length;
+    const result = {
+      checkedAt: new Date().toISOString(),
+      local: {
+        revision: localRev,
+        revisionLabel: formatRevisionLabel(localRev),
+        positions: localPos,
+        players: (local?.players || []).length,
+        matches: (local?.matches || []).length,
+        storage: getStorageSafetyStatus({ bytes: estimateSerializedStateBytes(local) }),
+      },
+      dataJson: { available: false, revision: null, positions: null, error: null },
+      firebase: { available: false, revision: null, positions: null, error: null },
+      positionDiffVsJson: null,
+      verdict: "unknown",
+      messages: [],
+    };
+
+    let jsonData = opts.dataJson || null;
+    if (!jsonData) {
+      try {
+        jsonData = await fetchPublishedDataFromJson();
+      } catch (err) {
+        result.dataJson.error = String(err?.message || err);
+      }
+    }
+    if (jsonData) {
+      result.dataJson = {
+        available: true,
+        revision: jsonData.dataRevision ?? 0,
+        revisionLabel: formatRevisionLabel(jsonData.dataRevision),
+        positions: (jsonData.playerMatchPositions || []).length,
+        players: (jsonData.players || []).length,
+        matches: (jsonData.matches || []).length,
+        error: null,
+      };
+      result.positionDiffVsJson = comparePlayerMatchPositionSets(
+        local?.playerMatchPositions,
+        jsonData.playerMatchPositions,
+      );
+    }
+
+    if (opts.skipFirebase) {
+      result.firebase.error = "skipped";
+    } else {
+      try {
+        const fb = await fetchPublishedFromFirebase();
+        if (fb) {
+          result.firebase = {
+            available: true,
+            revision: fb.dataRevision ?? 0,
+            revisionLabel: formatRevisionLabel(fb.dataRevision),
+            positions: (fb.playerMatchPositions || []).length,
+            players: (fb.players || []).length,
+            matches: (fb.matches || []).length,
+            error: null,
+          };
+        } else {
+          result.firebase.error = "Firebase published doc unavailable or not configured";
+        }
+      } catch (err) {
+        result.firebase.error = String(err?.message || err);
+      }
+    }
+
+    const jsonRev = result.dataJson.available ? result.dataJson.revision || 0 : null;
+    const fbRev = result.firebase.available ? result.firebase.revision || 0 : null;
+    const diff = result.positionDiffVsJson;
+
+    if (diff && diff.localOnlyCount === 0 && diff.publishedOnlyCount === 0 && diff.valueDiffCount === 0) {
+      if (jsonRev != null && localRev === jsonRev) {
+        result.verdict = "local_matches_data_json";
+        result.messages.push("Local playerMatchPositions match data.json (IDs and compared fields).");
+      } else {
+        result.verdict = "positions_match_revisions_differ";
+        result.messages.push(
+          "Position records match data.json, but dataRevision values differ — do not treat as fully identical publish state.",
+        );
+      }
+    } else if (diff && localRev > (jsonRev || 0) && diff.localOnlyCount > 0) {
+      result.verdict = "local_ahead_of_data_json";
+      result.messages.push(
+        `Local has ${diff.localOnlyCount} position id(s) not in data.json — likely unpublished local edits.`,
+      );
+    } else if (diff && (jsonRev || 0) > localRev && diff.publishedOnlyCount > 0) {
+      result.verdict = "data_json_ahead_of_local";
+      result.messages.push(
+        `data.json has ${diff.publishedOnlyCount} position id(s) not in local — local may be outdated or reset.`,
+      );
+    } else if (diff) {
+      result.verdict = "divergent";
+      result.messages.push(
+        `Position sets diverge (localOnly ${diff.localOnlyCount}, publishedOnly ${diff.publishedOnlyCount}, valueDiff ${diff.valueDiffCount}). Counts alone are not proof of equality.`,
+      );
+    } else {
+      result.verdict = "unknown";
+      result.messages.push("Could not compare against data.json.");
+    }
+
+    if (fbRev != null && jsonRev != null && fbRev !== jsonRev) {
+      result.messages.push(
+        `Firebase revision (${fbRev}) differs from data.json revision (${jsonRev}) — publish paths may be out of sync.`,
+      );
+    }
+    if (result.firebase.error && result.firebase.error !== "skipped") {
+      result.messages.push(`Firebase read-only check: ${result.firebase.error}`);
+    }
+    return result;
+  }
+
+  function validateImportPayload(parsed) {
+    const errors = [];
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, errors: ["Backup is not a JSON object."], preview: null };
+    }
+    const requiredArrays = ["leagues", "teams", "players", "matches"];
+    for (const key of requiredArrays) {
+      if (parsed[key] != null && !Array.isArray(parsed[key])) errors.push(`Field "${key}" must be an array.`);
+    }
+    if (parsed.playerMatchPositions != null && !Array.isArray(parsed.playerMatchPositions)) {
+      errors.push('Field "playerMatchPositions" must be an array when present.');
+    }
+    if (errors.length) return { ok: false, errors, preview: null };
+    const preview = {
+      dataRevision: parsed.dataRevision ?? 0,
+      revisionLabel: formatRevisionLabel(parsed.dataRevision),
+      leagues: (parsed.leagues || []).length,
+      teams: (parsed.teams || []).length,
+      players: (parsed.players || []).length,
+      matches: (parsed.matches || []).length,
+      playerMatchPositions: (parsed.playerMatchPositions || []).length,
+      transfers: (parsed.transfers || []).length,
+      hasBackupMeta: Boolean(parsed._backupMeta),
+      exportedAt: parsed._backupMeta?.exportedAt || null,
+    };
+    return { ok: true, errors: [], preview };
+  }
+
+  function exportBackupJson() {
+    if (!state) throw new Error("No local state to export");
+    const exportedAt = new Date().toISOString();
+    const payload = {
+      ...clone(state),
+      dataRevision: state.dataRevision ?? Date.now(),
+      _backupMeta: {
+        kind: "fc_data_v1-backup",
+        exportedAt,
+        sourceRevision: state.dataRevision ?? 0,
+        positionCount: (state.playerMatchPositions || []).length,
+        playerCount: (state.players || []).length,
+        matchCount: (state.matches || []).length,
+        storageBytes: estimateSerializedStateBytes(state),
+      },
+    };
+    const json = JSON.stringify(payload, null, 2);
+    // Verify parse round-trip before claiming success.
+    const parsed = JSON.parse(json);
+    const check = validateImportPayload(parsed);
+    if (!check.ok) throw new Error(`Backup validation failed: ${check.errors.join("; ")}`);
+    return { json, meta: payload._backupMeta, preview: check.preview };
+  }
+
+  function exportJson() {
+    const payload = { ...state, dataRevision: Date.now() };
+    delete payload._backupMeta;
+    return JSON.stringify(payload, null, 2);
+  }
+
+  function importJson(text, options = {}) {
+    const parsed = JSON.parse(text);
+    const check = validateImportPayload(parsed);
+    if (!check.ok) throw new Error(check.errors.join(" "));
+    if (options.previewOnly) return { ok: true, preview: check.preview, parsed };
+    if (options.requireConfirm && !options.confirmed) {
+      return { ok: false, error: "confirmation_required", preview: check.preview };
+    }
+    const clean = { ...parsed };
+    delete clean._backupMeta;
+    state = mergeState(seedSnapshot ?? buildStateFromSeed(clean), clean);
+    invalidatePlayerMatchPositionIndex();
+    ensureLeagueStadiums();
+    touchRevision();
+    const saved = save();
+    if (!saved.ok) {
+      throw new Error(
+        `Import merged in memory but localStorage save failed: ${saved.error?.message || "quota or privacy error"}. Export a backup immediately if possible.`,
+      );
+    }
+    return { ok: true, preview: check.preview, state };
   }
 
   function replaceArray(target, next) {
@@ -520,6 +1309,25 @@
     return `${String(playerId)}__${String(matchId)}`;
   }
 
+  function positionRecordSource(row) {
+    return row?.source === "lineup" ? "lineup" : "manual";
+  }
+
+  /**
+   * Manual rows always beat lineup rows. Manual can replace lineup.
+   * Lineup can replace lineup (prefer incoming when timestamps allow).
+   */
+  function pickMergedPositionRecord(prev, incoming) {
+    if (!incoming) return prev || null;
+    if (!prev) return incoming;
+    const prevSrc = positionRecordSource(prev);
+    const nextSrc = positionRecordSource(incoming);
+    if (prevSrc === "manual" && nextSrc === "lineup") return prev;
+    if (nextSrc === "manual") return incoming;
+    if (incoming.updatedAt && (!prev.updatedAt || incoming.updatedAt >= prev.updatedAt)) return incoming;
+    return prev;
+  }
+
   function mergePlayerMatchPositions(publishedList, localList) {
     const map = new Map();
     for (const row of publishedList ?? []) {
@@ -531,11 +1339,9 @@
     for (const row of localList ?? []) {
       if (!row?.playerId || !row?.matchId) continue;
       const id = row.id || playerMatchPositionId(row.playerId, row.matchId);
+      const incoming = { ...clone(row), id };
       const prev = map.get(id);
-      const manual = row.source === "manual";
-      if (!prev || manual || (row.updatedAt && (!prev.updatedAt || row.updatedAt >= prev.updatedAt))) {
-        map.set(id, { ...clone(row), id });
-      }
+      map.set(id, pickMergedPositionRecord(prev, incoming));
     }
     return [...map.values()];
   }
@@ -568,8 +1374,13 @@
       const next = normalizePlayerMatchPosition(raw);
       if (!next) continue;
       const i = list.findIndex((row) => row.id === next.id || (row.playerId === next.playerId && row.matchId === next.matchId));
-      if (i >= 0) list[i] = next;
-      else list.push(next);
+      if (i >= 0) {
+        const chosen = pickMergedPositionRecord(list[i], next);
+        if (chosen === list[i]) continue;
+        list[i] = chosen;
+      } else {
+        list.push(next);
+      }
       written += 1;
     }
     if (written) {
@@ -612,6 +1423,58 @@
     }
   }
 
+  function sideHasNamedLineupSlots(slots) {
+    return (Array.isArray(slots) ? slots : []).some((slot) => String(slot?.name ?? "").trim());
+  }
+
+  function matchSideHasNamedLineup(match, teamId) {
+    if (!match?.id || !teamId) return false;
+    if (teamId === match.homeTeamId) return sideHasNamedLineupSlots(match.lineups?.home);
+    if (teamId === match.awayTeamId) return sideHasNamedLineupSlots(match.lineups?.away);
+    return false;
+  }
+
+  /**
+   * Drop auto lineup seeds when the fixture/side no longer has a named XI.
+   * Manual / unknown / DNP rows are kept. Optional empty lineup → 0 recorded.
+   */
+  function clearLineupSeededPositionsForMatch(matchId, { teamId = "" } = {}) {
+    if (!matchId) return 0;
+    const before = ensurePlayerMatchPositions();
+    const next = before.filter((row) => {
+      if (row.matchId !== matchId) return true;
+      if (row.source !== "lineup") return true;
+      if (teamId && row.teamId !== teamId) return true;
+      return false;
+    });
+    const removed = before.length - next.length;
+    if (removed) {
+      state.playerMatchPositions = next;
+      touchRevision();
+      save();
+    }
+    return removed;
+  }
+
+  /** Remove lineup-sourced rows for matches/sides with no named XI (manual rows kept). */
+  function clearOrphanLineupMatchPositions() {
+    const list = ensurePlayerMatchPositions();
+    const matchById = new Map((state.matches ?? []).map((m) => [m.id, m]));
+    const next = list.filter((row) => {
+      if (row.source !== "lineup") return true;
+      const match = matchById.get(row.matchId);
+      if (!match) return false;
+      return matchSideHasNamedLineup(match, row.teamId);
+    });
+    const removed = list.length - next.length;
+    if (removed) {
+      state.playerMatchPositions = next;
+      touchRevision();
+      save();
+    }
+    return removed;
+  }
+
   function normPositionName(name) {
     return String(name ?? "")
       .normalize("NFD")
@@ -635,6 +1498,7 @@
       cleared += 1;
     }
     if (cleared) {
+      clearOrphanLineupMatchPositions();
       touchRevision();
       save();
     }
@@ -982,13 +1846,6 @@
     save();
   }
 
-  function removePlayer(playerId) {
-    state.players = state.players.filter((p) => p.id !== playerId);
-    tombstone("players", playerId);
-    touchRevision();
-    save();
-  }
-
   function stripPlayerFromSquadDepth(depth, playerId) {
     if (!depth || !playerId) return depth;
     const next = clone(depth);
@@ -1004,13 +1861,576 @@
     return next;
   }
 
+  /** Strip a player id from every team's saved squadDepth (no position-history writes). */
+  function stripPlayerFromAllSquadDepth(playerId) {
+    const id = String(playerId ?? "").trim();
+    if (!id) return 0;
+    let touched = 0;
+    for (const team of state.teams ?? []) {
+      if (!team?.squadDepth) continue;
+      const before = JSON.stringify(team.squadDepth);
+      team.squadDepth = stripPlayerFromSquadDepth(team.squadDepth, id);
+      if (JSON.stringify(team.squadDepth) !== before) touched += 1;
+    }
+    return touched;
+  }
+
+  function countPlayerMatchPositionsFor(playerId) {
+    const id = String(playerId ?? "").trim();
+    if (!id) return 0;
+    return ensurePlayerMatchPositions().filter((row) => row.playerId === id).length;
+  }
+
   /**
-   * Move an existing player to another team (same record, no duplicate).
-   * Clears them from the source squad depth chart; they appear on the destination roster immediately.
+   * Remove player from active roster only.
+   * Does NOT delete playerMatchPositions or match lineups.
+   * Strips the id from all squadDepth charts.
+   */
+  function removePlayer(playerId) {
+    const id = String(playerId ?? "").trim();
+    const positionRecordsKept = countPlayerMatchPositionsFor(id);
+    const depthChartsTouched = stripPlayerFromAllSquadDepth(id);
+    state.players = state.players.filter((p) => p.id !== id);
+    tombstone("players", id);
+    touchRevision();
+    save();
+    return { ok: true, playerId: id, positionRecordsKept, depthChartsTouched };
+  }
+
+  /** Canonical played tags (ST is flagged so it can be proposed as CF). */
+  const AUDIT_PLAYED_POSITION_TAGS = new Set([
+    "GK",
+    "CB",
+    "RB",
+    "LB",
+    "RM",
+    "LM",
+    "DM",
+    "CM",
+    "AM",
+    "RAM",
+    "LAM",
+    "RW",
+    "LW",
+    "CF",
+  ]);
+
+  function normAuditPlayerName(name) {
+    return String(name ?? "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+  }
+
+  function lineupNameKey(name) {
+    return normAuditPlayerName(String(name ?? "").replaceAll("_", " "));
+  }
+
+  /**
+   * Best-effort parse of makePlayerId(teamId, number, name) = teamId_number_Name_Parts.
+   * Returns null when the shape is ambiguous — never invents a player.
+   */
+  function parseMakePlayerIdShape(playerId, teamIds) {
+    const id = String(playerId ?? "").trim();
+    if (!id || !id.includes("_")) return null;
+    const known = [...(teamIds || [])].sort((a, b) => b.length - a.length);
+    let teamId = "";
+    let rest = "";
+    for (const tid of known) {
+      if (id.startsWith(`${tid}_`)) {
+        teamId = tid;
+        rest = id.slice(tid.length + 1);
+        break;
+      }
+    }
+    if (!teamId) {
+      const m = id.match(/^([^_]+)_(.+)$/);
+      if (!m) return null;
+      teamId = m[1];
+      rest = m[2];
+    }
+    const m2 = rest.match(/^([^_]+)_(.+)$/);
+    if (!m2) return null;
+    const numberRaw = m2[1];
+    const number = numberRaw === "n" ? null : Number(numberRaw);
+    const name = m2[2].replaceAll("_", " ").trim();
+    if (!name) return null;
+    return {
+      teamId,
+      number: Number.isFinite(number) && number > 0 ? Math.trunc(number) : null,
+      name,
+      nameKey: lineupNameKey(name),
+    };
+  }
+
+  function findLineupTeamForName(match, nameKey) {
+    if (!match || !nameKey) return null;
+    const sides = [
+      ["home", match.homeTeamId, match.lineups?.home],
+      ["away", match.awayTeamId, match.lineups?.away],
+    ];
+    const hits = [];
+    for (const [side, teamId, xi] of sides) {
+      if (!teamId || !Array.isArray(xi)) continue;
+      if (xi.some((slot) => lineupNameKey(slot?.name) === nameKey)) hits.push({ side, teamId });
+    }
+    if (hits.length === 1) return hits[0];
+    return null;
+  }
+
+  function suggestPlayerForOrphanId(orphanId, players, teamIds) {
+    const parsed = parseMakePlayerIdShape(orphanId, teamIds);
+    if (!parsed) return { candidates: [], confidence: "Low", evidence: "Player id is not a recognisable makePlayerId shape." };
+    const list = (players || []).filter((p) => p?.id);
+    const byNameNum = list.filter(
+      (p) =>
+        lineupNameKey(p.name) === parsed.nameKey &&
+        (parsed.number == null || Number(p.number) === parsed.number),
+    );
+    if (byNameNum.length === 1) {
+      return {
+        candidates: byNameNum,
+        confidence: "High",
+        evidence: `Exact name${parsed.number != null ? "+shirt" : ""} match to live player ${byNameNum[0].id} (id shape parse only — not current club).`,
+        parsed,
+      };
+    }
+    const byName = list.filter((p) => lineupNameKey(p.name) === parsed.nameKey);
+    if (byName.length === 1) {
+      return {
+        candidates: byName,
+        confidence: "Medium",
+        evidence: `Single live player name match for parsed name "${parsed.name}". Shirt/team not uniquely confirmed.`,
+        parsed,
+      };
+    }
+    if (byName.length > 1) {
+      return {
+        candidates: byName.slice(0, 8),
+        confidence: "Low",
+        evidence: `Multiple live players share parsed name "${parsed.name}" — manual investigation required.`,
+        parsed,
+      };
+    }
+    return {
+      candidates: [],
+      confidence: "Low",
+      evidence: `No live player matches parsed name "${parsed.name}" from orphan id.`,
+      parsed,
+    };
+  }
+
+  /**
+   * Non-destructive audit of playerMatchPositions integrity.
+   * Does not rewrite or delete records.
+   */
+  function auditPlayerMatchPositions(opts = {}) {
+    const records = opts.records ?? ensurePlayerMatchPositions();
+    const players = opts.players ?? state.players ?? [];
+    const matches = opts.matches ?? state.matches ?? [];
+    const teams = opts.teams ?? state.teams ?? [];
+    const playerIds = new Set(players.map((p) => p?.id).filter(Boolean));
+    const teamIds = new Set(teams.map((t) => t?.id).filter(Boolean));
+    const matchById = new Map(matches.map((m) => [m.id, m]));
+    const teamById = new Map(teams.map((t) => [t.id, t]));
+    const playerById = new Map(players.map((p) => [p.id, p]));
+    const issues = [];
+    const seen = new Map();
+    const attentionIds = new Set();
+    let validRecords = 0;
+
+    for (const row of records ?? []) {
+      const playerId = String(row?.playerId ?? "").trim();
+      const matchId = String(row?.matchId ?? "").trim();
+      const teamId = String(row?.teamId ?? "").trim();
+      const status = String(row?.status ?? "").trim().toLowerCase();
+      const position = String(row?.position ?? "").trim().toUpperCase();
+      const recordId = String(row?.id || (playerId && matchId ? playerMatchPositionId(playerId, matchId) : "")).trim();
+      const match = matchId ? matchById.get(matchId) : null;
+      const player = playerId ? playerById.get(playerId) : null;
+      const team = teamId ? teamById.get(teamId) : null;
+      const home = match ? teamById.get(match.homeTeamId) : null;
+      const away = match ? teamById.get(match.awayTeamId) : null;
+      const base = {
+        recordId,
+        playerId,
+        matchId,
+        teamId,
+        status,
+        position,
+        source: row?.source === "lineup" ? "lineup" : "manual",
+        notes: String(row?.notes ?? ""),
+        updatedAt: row?.updatedAt || "",
+        season: String(row?.season ?? ""),
+        playerName: player?.name || "",
+        teamName: team?.name || "",
+        matchday: match ? String(match.matchday ?? "") : "",
+        matchTime: match ? String(match.time ?? "") : "",
+        homeTeamId: match?.homeTeamId || "",
+        awayTeamId: match?.awayTeamId || "",
+        homeTeamName: home?.name || "",
+        awayTeamName: away?.name || "",
+        record: clone(row),
+      };
+      const rowIssues = [];
+
+      if (!playerId) rowIssues.push({ type: "missing_player_id", ...base });
+      else if (!player) {
+        const orphan = suggestPlayerForOrphanId(playerId, players, teamIds);
+        rowIssues.push({
+          type: "missing_player",
+          ...base,
+          orphanSuspect: Boolean(orphan.parsed),
+          orphanParsed: orphan.parsed || null,
+          orphanCandidates: (orphan.candidates || []).map((p) => ({ id: p.id, name: p.name, teamId: p.teamId, number: p.number })),
+          orphanConfidence: orphan.confidence,
+          orphanEvidence: orphan.evidence,
+        });
+        if (orphan.parsed) {
+          rowIssues.push({
+            type: "orphan_player_ref",
+            ...base,
+            orphanSuspect: true,
+            orphanParsed: orphan.parsed,
+            orphanCandidates: (orphan.candidates || []).map((p) => ({ id: p.id, name: p.name, teamId: p.teamId, number: p.number })),
+            orphanConfidence: orphan.confidence,
+            orphanEvidence: orphan.evidence,
+          });
+        }
+      }
+
+      if (!matchId) rowIssues.push({ type: "missing_match_id", ...base });
+      else if (!match) rowIssues.push({ type: "missing_match", ...base });
+
+      if (!teamId) rowIssues.push({ type: "ambiguous_club", ...base });
+      else if (!team) rowIssues.push({ type: "invalid_team", ...base });
+      else if (match && match.homeTeamId !== teamId && match.awayTeamId !== teamId) {
+        rowIssues.push({ type: "mismatched_club_fixture", ...base });
+      }
+
+      if (status === "played") {
+        if (!position) rowIssues.push({ type: "played_without_position", ...base });
+        else if (!AUDIT_PLAYED_POSITION_TAGS.has(position)) {
+          rowIssues.push({ type: "invalid_position", ...base });
+          rowIssues.push({ type: "invalid_position_tag", ...base });
+        }
+      } else if (status && !["played", "dnp", "unknown"].includes(status)) {
+        rowIssues.push({ type: "invalid_status", ...base });
+      }
+
+      if (playerId && matchId) {
+        const key = `${playerId}__${matchId}`;
+        if (seen.has(key)) {
+          rowIssues.push({
+            type: "duplicate_player_match",
+            ...base,
+            duplicateOf: seen.get(key),
+          });
+        } else {
+          seen.set(key, recordId || key);
+        }
+      }
+
+      if (rowIssues.length) {
+        for (const issue of rowIssues) {
+          issues.push(issue);
+          attentionIds.add(recordId || `${playerId}__${matchId}__${issues.length}`);
+        }
+      } else {
+        validRecords += 1;
+      }
+    }
+
+    const summary = {};
+    for (const issue of issues) {
+      summary[issue.type] = (summary[issue.type] || 0) + 1;
+    }
+    return {
+      issues,
+      summary,
+      totalRecords: (records ?? []).length,
+      validRecords,
+      attentionRecords: attentionIds.size,
+    };
+  }
+
+  function buildPlayerMatchPositionRepairProposals(opts = {}) {
+    const audit = opts.audit || auditPlayerMatchPositions(opts);
+    const players = opts.players ?? state.players ?? [];
+    const matches = opts.matches ?? state.matches ?? [];
+    const teams = opts.teams ?? state.teams ?? [];
+    const teamIds = new Set(teams.map((t) => t?.id).filter(Boolean));
+    const matchById = new Map(matches.map((m) => [m.id, m]));
+    const proposals = [];
+    const seenKeys = new Set();
+
+    function pushProposal(p) {
+      const key = `${p.action}:${p.recordId}:${p.field || ""}:${p.proposed?.playerId || ""}:${p.proposed?.teamId || ""}:${p.proposed?.position || ""}:${p.proposed?.status || ""}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      proposals.push(p);
+    }
+
+    for (const issue of audit.issues || []) {
+      const original = clone(issue.record || {});
+      const recordId =
+        issue.recordId ||
+        original.id ||
+        (original.playerId && original.matchId ? playerMatchPositionId(original.playerId, original.matchId) : "");
+      const match = matchById.get(issue.matchId);
+
+      if (issue.type === "missing_player" || issue.type === "orphan_player_ref") {
+        const orphan = suggestPlayerForOrphanId(issue.playerId, players, teamIds);
+        if (orphan.candidates.length === 1 && (orphan.confidence === "High" || orphan.confidence === "Medium")) {
+          const target = orphan.candidates[0];
+          const proposed = {
+            ...original,
+            playerId: target.id,
+            id: playerMatchPositionId(target.id, String(original.matchId || issue.matchId || "")),
+          };
+          pushProposal({
+            id: `rebind-player:${recordId}:${target.id}`,
+            action: "rebind_player",
+            field: "playerId",
+            recordId,
+            issueTypes: [issue.type],
+            confidence: orphan.confidence,
+            reason: "Rebind orphaned playerMatchPositions row to the unique live player suggested by id-shape/name evidence.",
+            evidence: orphan.evidence,
+            original,
+            proposed,
+            requiresManual: false,
+          });
+        } else {
+          pushProposal({
+            id: `manual-orphan:${recordId}`,
+            action: "manual_investigation",
+            field: "playerId",
+            recordId,
+            issueTypes: [issue.type],
+            confidence: "Low",
+            reason: "Manual Investigation Required — cannot safely reassign orphan player id.",
+            evidence: orphan.evidence || "No unique live player candidate.",
+            original,
+            proposed: null,
+            requiresManual: true,
+            candidates: orphan.candidates.map((p) => ({ id: p.id, name: p.name, teamId: p.teamId })),
+          });
+        }
+        continue;
+      }
+
+      if (issue.type === "ambiguous_club" || issue.type === "mismatched_club_fixture") {
+        const nameKey =
+          (issue.orphanParsed && issue.orphanParsed.nameKey) ||
+          lineupNameKey(issue.playerName) ||
+          (parseMakePlayerIdShape(issue.playerId, teamIds)?.nameKey ?? "");
+        const hit = findLineupTeamForName(match, nameKey);
+        if (hit) {
+          const proposed = { ...original, teamId: hit.teamId };
+          pushProposal({
+            id: `set-team:${recordId}:${hit.teamId}`,
+            action: "set_team_id",
+            field: "teamId",
+            recordId,
+            issueTypes: [issue.type],
+            confidence: "High",
+            reason: "Set historical teamId from unique lineup name match on one fixture side (not from current club).",
+            evidence: `Name matched ${hit.side} XI for team ${hit.teamId}. Current player.teamId was not used.`,
+            original,
+            proposed,
+            requiresManual: false,
+          });
+        } else {
+          pushProposal({
+            id: `manual-club:${recordId}:${issue.type}`,
+            action: "manual_investigation",
+            field: "teamId",
+            recordId,
+            issueTypes: [issue.type],
+            confidence: "Low",
+            reason: "Manual Investigation Required — historical club cannot be proven from lineup evidence.",
+            evidence:
+              issue.type === "ambiguous_club"
+                ? "Blank teamId and no unique lineup-side name match."
+                : "teamId is not home/away for the fixture; no unique lineup-side name match.",
+            original,
+            proposed: null,
+            requiresManual: true,
+          });
+        }
+        continue;
+      }
+
+      if (issue.type === "invalid_position" || issue.type === "invalid_position_tag") {
+        const raw = String(issue.position || original.position || "").trim().toUpperCase();
+        const aliases = { CDM: "DM", CAM: "AM", ST: "CF", RWB: "RB", LWB: "LB" };
+        if (aliases[raw] && AUDIT_PLAYED_POSITION_TAGS.has(aliases[raw])) {
+          pushProposal({
+            id: `canon-pos:${recordId}:${aliases[raw]}`,
+            action: "canonicalize_position",
+            field: "position",
+            recordId,
+            issueTypes: [issue.type],
+            confidence: "High",
+            reason: `Canonicalise known alias ${raw} → ${aliases[raw]}.`,
+            evidence: "Alias map only; does not invent an unrelated position.",
+            original,
+            proposed: { ...original, position: aliases[raw], status: "played" },
+            requiresManual: false,
+          });
+        } else {
+          pushProposal({
+            id: `manual-pos:${recordId}`,
+            action: "manual_investigation",
+            field: "position",
+            recordId,
+            issueTypes: [issue.type],
+            confidence: "Low",
+            reason: "Manual Investigation Required — position tag is not a known alias.",
+            evidence: `Stored position "${raw || "—"}" is not in the valid played-position set.`,
+            original,
+            proposed: null,
+            requiresManual: true,
+          });
+        }
+        continue;
+      }
+
+      if (issue.type === "duplicate_player_match") {
+        pushProposal({
+          id: `manual-dup:${recordId}`,
+          action: "manual_investigation",
+          field: "duplicate",
+          recordId,
+          issueTypes: [issue.type],
+          confidence: "Low",
+          reason: "Manual Investigation Required — duplicates are never auto-deleted. Prefer keeping manual over lineup when reviewing.",
+          evidence: `Duplicate key ${issue.playerId}__${issue.matchId}; other id ${issue.duplicateOf || "—"}.`,
+          original,
+          proposed: null,
+          requiresManual: true,
+        });
+      }
+    }
+
+    return { audit, proposals };
+  }
+
+  function exportPlayerMatchPositionsBackup(records, meta = {}) {
+    return JSON.stringify(
+      {
+        kind: "playerMatchPositions-repair-backup",
+        exportedAt: new Date().toISOString(),
+        count: (records || []).length,
+        meta,
+        records: clone(records || []),
+      },
+      null,
+      2,
+    );
+  }
+
+  /**
+   * Apply only explicitly selected repair proposals after backup.
+   * Never mutates unselected rows. Does not auto-delete duplicates.
+   * Manual→lineup protection still applies via pickMergedPositionRecord on upserts.
+   */
+  function applyPlayerMatchPositionRepairs(selectedProposals, opts = {}) {
+    const list = ensurePlayerMatchPositions();
+    const selected = (selectedProposals || []).filter((p) => p && p.proposed && !p.requiresManual);
+    if (!selected.length) {
+      return { ok: false, error: "No applyable proposals selected.", applied: [], backup: null, skipped: selectedProposals || [] };
+    }
+    if (opts.requireBackup !== false && !opts.backupAck) {
+      return { ok: false, error: "Backup acknowledgement required before repair.", applied: [], backup: null, skipped: selected };
+    }
+
+    const originals = [];
+    for (const proposal of selected) {
+      const matchId = String(proposal.original?.matchId || "").trim();
+      const playerId = String(proposal.original?.playerId || "").trim();
+      const id = String(proposal.original?.id || proposal.recordId || "").trim();
+      const row =
+        list.find((r) => (id && r.id === id) || (playerId && matchId && r.playerId === playerId && r.matchId === matchId)) ||
+        null;
+      if (row) originals.push(clone(row));
+      else if (proposal.original) originals.push(clone(proposal.original));
+    }
+    const backup = {
+      json: exportPlayerMatchPositionsBackup(originals, { repairCount: selected.length }),
+      records: originals,
+      createdAt: new Date().toISOString(),
+    };
+
+    const applied = [];
+    const skipped = [];
+    for (const proposal of selected) {
+      if (proposal.action === "manual_investigation" || !proposal.proposed) {
+        skipped.push({ proposal, reason: "manual_investigation" });
+        continue;
+      }
+      const matchId = String(proposal.original?.matchId || proposal.proposed.matchId || "").trim();
+      const oldPlayerId = String(proposal.original?.playerId || "").trim();
+      const id = String(proposal.original?.id || proposal.recordId || "").trim();
+      const idx = list.findIndex(
+        (r) => (id && r.id === id) || (oldPlayerId && matchId && r.playerId === oldPlayerId && r.matchId === matchId),
+      );
+      if (idx < 0) {
+        skipped.push({ proposal, reason: "original_not_found" });
+        continue;
+      }
+      const prev = list[idx];
+      if (prev.source === "manual" && proposal.proposed.source === "lineup" && proposal.action !== "rebind_player") {
+        skipped.push({ proposal, reason: "manual_protected" });
+        continue;
+      }
+      const nextRaw = {
+        ...prev,
+        ...proposal.proposed,
+        source: prev.source === "manual" ? "manual" : proposal.proposed.source || prev.source,
+        updatedAt: new Date().toISOString(),
+      };
+      if (proposal.action === "rebind_player") {
+        nextRaw.playerId = proposal.proposed.playerId;
+        nextRaw.id = playerMatchPositionId(nextRaw.playerId, nextRaw.matchId);
+      } else {
+        nextRaw.id = playerMatchPositionId(nextRaw.playerId, nextRaw.matchId);
+      }
+      const normalized = normalizePlayerMatchPosition(nextRaw);
+      if (!normalized) {
+        skipped.push({ proposal, reason: "normalize_failed" });
+        continue;
+      }
+      // Keep manual source if original was manual.
+      if (prev.source === "manual") normalized.source = "manual";
+      const chosen = pickMergedPositionRecord(prev, { ...normalized, source: normalized.source });
+      // For intentional rebind/set_team/canonicalize, prefer normalized when same source family.
+      const finalRow =
+        proposal.action === "rebind_player" || proposal.action === "set_team_id" || proposal.action === "canonicalize_position"
+          ? { ...normalized, source: prev.source === "manual" ? "manual" : normalized.source }
+          : chosen;
+      list[idx] = finalRow;
+      applied.push({ proposalId: proposal.id, action: proposal.action, before: clone(prev), after: clone(finalRow) });
+    }
+
+    if (applied.length) {
+      touchRevision();
+      save();
+    }
+    return { ok: true, applied, skipped, backup };
+  }
+
+  /**
+   * Move an existing player to another team (same record, stable player id).
+   * Clears them from all squad depth charts; historical playerMatchPositions are kept as-is
+   * (teamId on those rows is NOT rewritten).
    * @param {string} playerId
    * @param {string} toTeamId
    * @param {{ fromTeamId?: string, sortOrder?: number }} [options]
-   * @returns {{ ok: true, player: object, fromTeamId: string, toTeamId: string, previousPlayerId: string } | { ok: false, error: string }}
+   * @returns {{ ok: true, player: object, fromTeamId: string, toTeamId: string, previousPlayerId: string, positionRecordsKept: number } | { ok: false, error: string }}
    */
   function transferPlayer(playerId, toTeamId, options = {}) {
     const id = String(playerId ?? "").trim();
@@ -1032,34 +2452,32 @@
     const destTeam = state.teams.find((t) => t.id === destTeamId);
     if (!destTeam) return { ok: false, error: "Destination team not found." };
 
-    const nextId = makePlayerId(destTeamId, player.number, player.name);
-    if (nextId !== id && state.players.some((p) => p.id === nextId)) {
-      return {
-        ok: false,
-        error: "A player with the same number and name already exists on the destination team.",
-      };
-    }
-
-    const sourceTeam = state.teams.find((t) => t.id === fromTeamId);
-    if (sourceTeam?.squadDepth) {
-      sourceTeam.squadDepth = stripPlayerFromSquadDepth(sourceTeam.squadDepth, id);
-    }
+    const positionRecordsKept = countPlayerMatchPositionsFor(id);
+    stripPlayerFromAllSquadDepth(id);
 
     const targetMax = state.players
       .filter((p) => p.teamId === destTeamId && p.id !== id)
       .reduce((m, p) => Math.max(m, p.sortOrder ?? -1), -1);
-    const moved = { ...player, teamId: destTeamId, sortOrder: options.sortOrder ?? targetMax + 1 };
-    if (nextId !== id) {
-      moved.id = nextId;
-      tombstone("players", id);
-    }
+    const moved = {
+      ...player,
+      id,
+      teamId: destTeamId,
+      sortOrder: options.sortOrder ?? targetMax + 1,
+    };
 
     state.players[idx] = moved;
-    untombstone("players", moved.id);
+    untombstone("players", id);
     touchRevision();
     save();
 
-    return { ok: true, player: moved, fromTeamId, toTeamId: destTeamId, previousPlayerId: id };
+    return {
+      ok: true,
+      player: moved,
+      fromTeamId,
+      toTeamId: destTeamId,
+      previousPlayerId: id,
+      positionRecordsKept,
+    };
   }
 
   /** Persist drag-and-drop order for a team’s squad list (Players tab + public roster). */
@@ -1158,21 +2576,8 @@
   function resetToSeed() {
     if (!seedSnapshot) return;
     state = clone(seedSnapshot);
+    invalidatePlayerMatchPositionIndex();
     save();
-  }
-
-  function exportJson() {
-    const payload = { ...state, dataRevision: Date.now() };
-    return JSON.stringify(payload, null, 2);
-  }
-
-  function importJson(text) {
-    const parsed = JSON.parse(text);
-    state = mergeState(seedSnapshot ?? buildStateFromSeed(parsed), parsed);
-    ensureLeagueStadiums();
-    touchRevision();
-    save();
-    return state;
   }
 
   function getPin() {
@@ -1237,6 +2642,15 @@
     upsertPlayer,
     removePlayer,
     transferPlayer,
+    stripPlayerFromSquadDepth,
+    stripPlayerFromAllSquadDepth,
+    countPlayerMatchPositionsFor,
+    auditPlayerMatchPositions,
+    buildPlayerMatchPositionRepairProposals,
+    exportPlayerMatchPositionsBackup,
+    applyPlayerMatchPositionRepairs,
+    parseMakePlayerIdShape,
+    suggestPlayerForOrphanId,
     reorderTeamPlayers,
     reorderLeagueTeams,
     reorderMatches,
@@ -1245,7 +2659,10 @@
     upsertPlayerMatchPositions,
     removePlayerMatchPosition,
     clearClubPlayerMatchPositions,
+    clearLineupSeededPositionsForMatch,
+    clearOrphanLineupMatchPositions,
     seedPlayerMatchPositionsFromLineups,
+    mergePlayerMatchPositions,
     clearAllMatchLineups,
     setStandings,
     setTopScorers,
@@ -1256,8 +2673,31 @@
     normalizeTransfersList,
     resetToSeed,
     exportJson,
+    exportBackupJson,
+    validateImportPayload,
     importJson,
     save,
+    getLastSaveError,
+    estimateSerializedStateBytes,
+    getStorageSafetyStatus,
+    comparePlayerMatchPositionSets,
+    buildPublishSyncStatus,
+    buildDatasetReconciliationPreview,
+    buildDatasetReconciliationAgainstDataJson,
+    buildMatchRecoveryPreviewAgainstDataJson,
+    exportExactLocalBackupForRecovery,
+    applySelectedMatchRecovery,
+    buildProvenanceAuditAgainstDataJson,
+    buildSourceConflictResolutionPreviewAgainstDataJson,
+    applySelectedSourceConflictResolutions,
+    invalidatePlayerMatchPositionIndex,
+    ensurePlayerMatchPositionIndex,
+    getPlayerMatchPositionsForPlayer,
+    getPlayerMatchPositionsForMatch,
+    buildIndexedPositionCountsForPlayer,
+    STORAGE_KEY,
+    STORAGE_WARN_BYTES,
+    STORAGE_HIGH_BYTES,
     getPin,
     setPin,
     login,

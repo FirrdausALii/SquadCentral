@@ -7,22 +7,41 @@
   const DEPTH_PLAYERS_PER_SLOT = 2;
   const DEPTH_CHART_SIZE = DEPTH_GK_COUNT + DEPTH_OUTFIELD_SLOTS * DEPTH_PLAYERS_PER_SLOT;
 
-  /** Outfield slot tags left → right, back → front (GK is separate). */
+  /**
+   * Outfield slot tags left → right, back → front (GK is separate).
+   * Full XI order after GK:
+   * 4-3-3 GK,LB,CB,CB,RB,CM,DM,CM,LW,CF,RW
+   * 4-2-3-1 GK,LB,CB,CB,RB,CM,CM,LW,AM,RW,CF
+   * 4-4-2 GK,LB,CB,CB,RB,LM,CM,CM,RM,CF,CF
+   * 4-1-4-1 GK,LB,CB,CB,RB,DM,LW,AM,AM,RW,CF
+   * 4-3-1-2 GK,LB,CB,CB,RB,CM,DM,CM,AM,CF,CF
+   * 4-2-2-2 GK,LB,CB,CB,RB,DM,DM,AM,AM,CF,CF
+   * 4-4-1-1 GK,LB,CB,CB,RB,LM,CM,CM,RM,AM,CF
+   * 3-4-3 GK,CB,CB,CB,LM,CM,CM,RM,LW,CF,RW
+   * 3-4-2-1 GK,CB,CB,CB,LM,CM,CM,RM,AM,AM,CF
+   * 3-5-2 GK,CB,CB,CB,LM,CM,DM,CM,RM,CF,CF
+   * 3-4-1-2 GK,CB,CB,CB,LM,CM,CM,RM,AM,CF,CF
+   * 3-3-2-2 GK,CB,CB,CB,LM,CM,RM,AM,AM,CF,CF
+   * 5-3-2 GK,LB,CB,CB,CB,RB,CM,DM,CM,CF,CF
+   * 5-4-1 GK,LB,CB,CB,CB,RB,LM,CM,CM,RM,CF
+   * 5-2-3 GK,LB,CB,CB,CB,RB,CM,CM,LW,CF,RW
+   */
   const FORMATION_SLOT_TEMPLATES = {
-    "4-3-3": ["LB", "CB", "CB", "RB", "DM", "CM", "CM", "LW", "CF", "RW"],
-    "4-4-2": ["LB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "CF", "CF"],
+    "4-3-3": ["LB", "CB", "CB", "RB", "CM", "DM", "CM", "LW", "CF", "RW"],
     "4-2-3-1": ["LB", "CB", "CB", "RB", "CM", "CM", "LW", "AM", "RW", "CF"],
+    "4-4-2": ["LB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "CF", "CF"],
     "4-1-4-1": ["LB", "CB", "CB", "RB", "DM", "LW", "AM", "AM", "RW", "CF"],
-    "4-3-1-2": ["LB", "CB", "CB", "RB", "CM", "CM", "CM", "AM", "CF", "CF"],
-    "4-2-2-2": ["LB", "CB", "CB", "RB", "CM", "CM", "LW", "RW", "CF", "CF"],
+    "4-3-1-2": ["LB", "CB", "CB", "RB", "CM", "DM", "CM", "AM", "CF", "CF"],
+    "4-2-2-2": ["LB", "CB", "CB", "RB", "DM", "DM", "AM", "AM", "CF", "CF"],
     "4-4-1-1": ["LB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "AM", "CF"],
-    "3-5-2": ["CB", "CB", "CB", "LM", "DM", "CM", "CM", "RM", "CF", "CF"],
-    "3-4-3": ["CB", "CB", "CB", "LM", "DM", "DM", "RM", "LW", "CF", "RW"],
+    "3-4-3": ["CB", "CB", "CB", "LM", "CM", "CM", "RM", "LW", "CF", "RW"],
     "3-4-2-1": ["CB", "CB", "CB", "LM", "CM", "CM", "RM", "AM", "AM", "CF"],
+    "3-5-2": ["CB", "CB", "CB", "LM", "CM", "DM", "CM", "RM", "CF", "CF"],
     "3-4-1-2": ["CB", "CB", "CB", "LM", "CM", "CM", "RM", "AM", "CF", "CF"],
+    "3-3-2-2": ["CB", "CB", "CB", "LM", "CM", "RM", "AM", "AM", "CF", "CF"],
     "3-4-3 Diamond": ["CB", "CB", "CB", "DM", "CM", "CM", "AM", "LW", "CF", "RW"],
-    "5-4-1": ["LB", "CB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "CF"],
     "5-3-2": ["LB", "CB", "CB", "CB", "RB", "CM", "DM", "CM", "CF", "CF"],
+    "5-4-1": ["LB", "CB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "CF"],
     "5-2-3": ["LB", "CB", "CB", "CB", "RB", "CM", "CM", "LW", "CF", "RW"],
   };
 
@@ -403,6 +422,25 @@
     ST: ["ST", "CF"],
   };
 
+  /** Tags accepted from Players-tab fixture records (Phase 1+3). */
+  const VALID_PLAYED_POSITION_TAGS = new Set([
+    "GK",
+    "CB",
+    "RB",
+    "LB",
+    "RM",
+    "LM",
+    "DM",
+    "CM",
+    "AM",
+    "RAM",
+    "LAM",
+    "RW",
+    "LW",
+    "CF",
+    "ST",
+  ]);
+
   function positionTagKey(tag) {
     const t = String(tag ?? "").trim().toUpperCase();
     if (t === "CDM") return "DM";
@@ -410,77 +448,349 @@
     return t;
   }
 
+  function normalizePlayedPositionTag(tag) {
+    const raw = String(tag ?? "").trim().toUpperCase();
+    if (!raw) return "";
+    if (VALID_PLAYED_POSITION_TAGS.has(raw)) return raw === "ST" ? "CF" : raw;
+    const canon = canonicalPosTag(raw);
+    if (VALID_PLAYED_POSITION_TAGS.has(canon)) return canon === "ST" ? "CF" : canon;
+    return "";
+  }
+
+  function isValidPlayedPositionTag(tag) {
+    return Boolean(normalizePlayedPositionTag(tag));
+  }
+
+  /**
+   * Build per-player position frequency from playerMatchPositions rows.
+   * Only status===played with a valid tag; DNP/Unknown/empty/invalid excluded.
+   * Duplicate player+match pairs count once. Optional teamId / roster / match filters.
+   *
+   * Club scope (when opts.teamId set):
+   * - Requires row.teamId === teamId (blank/other club excluded — no silent current-club inference).
+   * - If opts.matches provided, also requires the match involves that club as home or away.
+   */
+  function buildPositionCountsFromRecords(records, opts = {}) {
+    const teamId = String(opts.teamId ?? "").trim();
+    const rosterIds = opts.rosterIds instanceof Set ? opts.rosterIds : new Set(opts.rosterIds || []);
+    const matchIds = opts.matchIds instanceof Set ? opts.matchIds : opts.matchIds ? new Set(opts.matchIds) : null;
+    const matchById =
+      opts.matches instanceof Map
+        ? opts.matches
+        : Array.isArray(opts.matches)
+          ? new Map(opts.matches.map((m) => [m.id, m]))
+          : null;
+    const byPlayer = {};
+    const seen = new Set();
+    for (const row of records || []) {
+      if (!row || String(row.status ?? "").toLowerCase() !== "played") continue;
+      const playerId = String(row.playerId ?? "").trim();
+      if (!playerId) continue;
+      if (rosterIds.size && !rosterIds.has(playerId)) continue;
+      const rowTeamId = String(row.teamId ?? "").trim();
+      if (teamId) {
+        if (!rowTeamId || rowTeamId !== teamId) continue;
+      }
+      const matchId = String(row.matchId ?? "").trim();
+      if (matchIds && matchId && !matchIds.has(matchId)) continue;
+      if (teamId && matchById && matchId) {
+        const match = matchById.get(matchId);
+        if (match && match.homeTeamId !== teamId && match.awayTeamId !== teamId) continue;
+      }
+      const tag = normalizePlayedPositionTag(row.position);
+      if (!tag) continue;
+      const dedupeKey = `${playerId}__${matchId || `row:${seen.size}`}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      if (!byPlayer[playerId]) byPlayer[playerId] = {};
+      byPlayer[playerId][tag] = (byPlayer[playerId][tag] || 0) + 1;
+    }
+    return byPlayer;
+  }
+
+  function playedTotalFromCounts(counts) {
+    return Object.values(counts || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
+  }
+
+  /** Highest-frequency tag; ties break alphabetically for stability. */
+  function primaryTagFromCounts(counts) {
+    let bestTag = "";
+    let bestN = -1;
+    for (const [tag, nRaw] of Object.entries(counts || {})) {
+      const n = Number(nRaw) || 0;
+      if (n <= 0) continue;
+      if (n > bestN || (n === bestN && tag.localeCompare(bestTag) < 0)) {
+        bestN = n;
+        bestTag = tag;
+      }
+    }
+    return bestTag;
+  }
+
+  function formatCountsSummary(counts) {
+    return Object.entries(counts || {})
+      .filter(([, n]) => Number(n) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]) || String(a[0]).localeCompare(String(b[0])))
+      .map(([tag, n]) => `${tag} ${n}`)
+      .join(", ");
+  }
+
+  function findStaleSquadDepthIds(depth, roster) {
+    const rosterIds = new Set((roster || []).map((p) => p?.id).filter(Boolean));
+    const stale = [];
+    const normalized = normalizeSquadDepth(depth);
+    for (const id of normalized.goalkeepers || []) {
+      if (id && !rosterIds.has(id)) stale.push(id);
+    }
+    for (const slot of normalized.slots || []) {
+      for (const id of slot.players || []) {
+        if (id && !rosterIds.has(id)) stale.push(id);
+      }
+    }
+    return [...new Set(stale)];
+  }
+
+  function clearSelectedDepthPicks(depth, selectedKeys) {
+    const next = normalizeSquadDepth(depth);
+    const keys = selectedKeys instanceof Set ? selectedKeys : new Set(selectedKeys || []);
+    for (const key of keys) {
+      const gk = String(key).match(/^gk:(\d+)$/);
+      if (gk) {
+        const i = Number(gk[1]);
+        if (i >= 0 && i < DEPTH_GK_COUNT) next.goalkeepers[i] = "";
+        continue;
+      }
+      const slot = String(key).match(/^slot:(\d+)(?::([01]))?$/);
+      if (slot) {
+        const i = Number(slot[1]);
+        if (i < 0 || i >= next.slots.length) continue;
+        if (slot[2] == null) next.slots[i].players = ["", ""];
+        else next.slots[i].players[Number(slot[2])] = "";
+      }
+    }
+    return next;
+  }
+
   /**
    * Rank depth from recorded match positions.
    * countsByPlayer: { [playerId]: { [tag]: number } }
-   * Profile role/pos is used only when that player has no played tags.
-   * Does not write player profiles.
+   * Profile role/pos is used only when that player has no valid played tags.
+   * Tie-break: higher slot score → higher total played → roster order → playerId → slot index.
+   * Does not write player profiles or persist squadDepth.
+   *
+   * opts.mode: "all" | "empty" | "selected" (default all when replaceExisting!==false)
+   * opts.selectedKeys: ["gk:0","slot:3"] for mode "selected"
+   * opts.returnMeta: if true, returns { depth, assignments, staleIds, warnings }
    */
   function fillDepthFromPositionHistory(depth, roster, countsByPlayer, opts = {}) {
-    const replaceExisting = opts.replaceExisting !== false;
-    const next = replaceExisting ? clearDepthPicks(depth) : normalizeSquadDepth(depth);
+    const mode =
+      opts.mode ||
+      (opts.replaceExisting === false ? "empty" : opts.selectedKeys?.length ? "selected" : "all");
+    const previous = normalizeSquadDepth(depth);
+    let next;
+    if (mode === "all") next = clearDepthPicks(depth);
+    else if (mode === "selected") next = clearSelectedDepthPicks(depth, opts.selectedKeys);
+    else next = normalizeSquadDepth(depth);
+
     const used = depthPlayerIds(next);
     const list = Array.isArray(roster) ? roster.filter((p) => p?.id) : [];
+    const rosterIndex = new Map(list.map((p, i) => [p.id, i]));
     const countsFor = (playerId) => countsByPlayer?.[playerId] || countsByPlayer?.get?.(playerId) || {};
-    const playedTotal = (playerId) =>
-      Object.values(countsFor(playerId)).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    const playedTotal = (playerId) => playedTotalFromCounts(countsFor(playerId));
 
-    function scoreForSlot(tag, player) {
-      const family = POSITION_SLOT_FAMILY[positionTagKey(tag)] || [positionTagKey(tag)];
+    function gkEligible(player) {
       const counts = countsFor(player.id);
       const played = playedTotal(player.id);
-      let score = 0;
-      family.forEach((token, index) => {
-        const n = Number(counts[token] || counts[positionTagKey(token)] || 0);
-        if (n > 0) score += n * (index === 0 ? 10 : 3);
-      });
-      if (played > 0) return score;
-      const role = positionTagKey(player.role);
-      if (role && family[0] === role) return 2;
-      if (role && family.includes(role)) return 1;
-      const pos = String(player.pos ?? "").trim().toUpperCase();
-      if (!role && pos === "GK" && family[0] === "GK") return 1;
-      if (!role && pos === "DF" && ["RB", "LB", "CB", "RWB", "LWB", "RCB", "LCB"].includes(family[0])) return 1;
-      if (!role && pos === "MF" && ["DM", "CM", "AM", "LM", "RM", "RAM", "LAM"].includes(family[0])) return 1;
-      if (!role && pos === "FW" && ["CF", "ST", "LW", "RW"].includes(family[0])) return 1;
-      return 0;
+      if (played > 0) return Number(counts.GK || 0) > 0;
+      return isGoalkeeperPlayer(player);
     }
 
-    const assignments = [];
-    const gkTags = next.goalkeepers.map(() => "GK");
-    gkTags.forEach((_, index) => {
+    function outfieldEligible(player) {
+      const counts = countsFor(player.id);
+      const played = playedTotal(player.id);
+      if (played > 0) {
+        return Object.entries(counts).some(([tag, n]) => Number(n) > 0 && positionTagKey(tag) !== "GK");
+      }
+      return !isGoalkeeperPlayer(player);
+    }
+
+    function scoreForSlot(tag, player) {
+      const want = positionTagKey(tag);
+      const family = POSITION_SLOT_FAMILY[want] || [want];
+      const counts = countsFor(player.id);
+      const played = playedTotal(player.id);
+      const isGkSlot = want === "GK";
+      if (isGkSlot && !gkEligible(player)) return { score: 0, source: null, freq: 0, totalPlayed: played };
+      if (!isGkSlot && !outfieldEligible(player)) return { score: 0, source: null, freq: 0, totalPlayed: played };
+
+      if (played > 0) {
+        let score = 0;
+        let exactFreq = 0;
+        family.forEach((token, index) => {
+          const key = positionTagKey(token);
+          const n = Number(counts[token] || counts[key] || 0);
+          if (n > 0) {
+            score += n * (index === 0 ? 1000 : 100);
+            if (index === 0) exactFreq = n;
+          }
+        });
+        const primary = primaryTagFromCounts(counts);
+        if (primary && positionTagKey(primary) === want) score += 500;
+        return { score, source: score > 0 ? "history" : null, freq: exactFreq, totalPlayed: played };
+      }
+
+      const role = positionTagKey(player.role);
+      let score = 0;
+      if (role && family[0] === role) score = 20;
+      else if (role && family.includes(role)) score = 10;
+      else {
+        const pos = String(player.pos ?? "").trim().toUpperCase();
+        if (!role && pos === "GK" && family[0] === "GK") score = 8;
+        else if (!role && pos === "DF" && ["RB", "LB", "CB", "RWB", "LWB", "RCB", "LCB"].includes(family[0])) score = 8;
+        else if (!role && pos === "MF" && ["DM", "CM", "AM", "LM", "RM", "RAM", "LAM"].includes(family[0])) score = 8;
+        else if (!role && pos === "FW" && ["CF", "ST", "LW", "RW"].includes(family[0])) score = 8;
+      }
+      return { score, source: score > 0 ? "profile" : null, freq: 0, totalPlayed: 0 };
+    }
+
+    const candidates = [];
+    next.goalkeepers.forEach((_, index) => {
       if (next.goalkeepers[index]) return;
       for (const player of list) {
         if (used.has(player.id)) continue;
-        const score = scoreForSlot("GK", player);
-        if (score > 0) assignments.push({ kind: "gk", index, playerId: player.id, score });
+        const scored = scoreForSlot("GK", player);
+        if (scored.score > 0) {
+          candidates.push({
+            kind: "gk",
+            index,
+            pass: 0,
+            playerId: player.id,
+            tag: "GK",
+            ...scored,
+            rosterIndex: rosterIndex.get(player.id) ?? 9999,
+          });
+        }
       }
     });
     next.slots.forEach((slot, index) => {
       for (const pass of [0, 1]) {
         if (slot.players[pass]) continue;
         for (const player of list) {
-          if (isGoalkeeperPlayer(player) && playedTotal(player.id) === 0 && positionTagKey(player.role) === "GK") continue;
-          const score = scoreForSlot(slot.tag, player);
-          if (score > 0) assignments.push({ kind: "slot", index, pass, playerId: player.id, score });
+          if (used.has(player.id)) continue;
+          const scored = scoreForSlot(slot.tag, player);
+          if (scored.score > 0) {
+            candidates.push({
+              kind: "slot",
+              index,
+              pass,
+              playerId: player.id,
+              tag: slot.tag,
+              ...scored,
+              rosterIndex: rosterIndex.get(player.id) ?? 9999,
+            });
+          }
         }
       }
     });
-    assignments.sort((a, b) => b.score - a.score || a.index - b.index);
-    for (const row of assignments) {
+
+    candidates.sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.totalPlayed - a.totalPlayed ||
+        a.rosterIndex - b.rosterIndex ||
+        String(a.playerId).localeCompare(String(b.playerId)) ||
+        a.index - b.index ||
+        a.pass - b.pass,
+    );
+
+    const applied = [];
+    for (const row of candidates) {
       if (used.has(row.playerId)) continue;
       if (row.kind === "gk") {
         if (next.goalkeepers[row.index]) continue;
         next.goalkeepers[row.index] = row.playerId;
         used.add(row.playerId);
+        applied.push(row);
         continue;
       }
       if (next.slots[row.index].players[row.pass]) continue;
       if (next.slots[row.index].players.includes(row.playerId)) continue;
       next.slots[row.index].players[row.pass] = row.playerId;
       used.add(row.playerId);
+      applied.push(row);
     }
-    return next;
+
+    if (!opts.returnMeta) return next;
+
+    const rosterMap = new Map(list.map((p) => [p.id, p]));
+    const assignments = [];
+    next.goalkeepers.forEach((id, index) => {
+      const prev = previous.goalkeepers[index] || "";
+      const player = id ? rosterMap.get(id) : null;
+      const counts = id ? countsFor(id) : {};
+      const source =
+        applied.find((a) => a.kind === "gk" && a.index === index)?.source ||
+        (id ? (playedTotal(id) > 0 ? "history" : "profile") : null);
+      assignments.push({
+        key: `gk:${index}`,
+        kind: "gk",
+        index,
+        pass: 0,
+        tag: "GK",
+        label: `GK ${index + 1}`,
+        playerId: id || "",
+        playerName: player?.name || "",
+        previousPlayerId: prev,
+        source: id ? source : null,
+        countsSummary: formatCountsSummary(counts),
+        freq: Number(counts.GK || 0),
+        empty: !id,
+        replacedManual: Boolean(prev && prev !== id),
+        keptManual: Boolean(prev && prev === id && mode !== "all"),
+      });
+    });
+    next.slots.forEach((slot, index) => {
+      for (const pass of [0, 1]) {
+        const id = slot.players[pass] || "";
+        const prev = previous.slots[index]?.players?.[pass] || "";
+        const player = id ? rosterMap.get(id) : null;
+        const counts = id ? countsFor(id) : {};
+        const appliedRow = applied.find((a) => a.kind === "slot" && a.index === index && a.pass === pass);
+        const source =
+          appliedRow?.source || (id ? (playedTotal(id) > 0 ? "history" : "profile") : null);
+        assignments.push({
+          key: `slot:${index}:${pass}`,
+          kind: "slot",
+          index,
+          pass,
+          tag: slot.tag,
+          label: `${slot.tag} · ${pass === 0 ? "1st" : "2nd"}`,
+          playerId: id || "",
+          playerName: player?.name || "",
+          previousPlayerId: prev,
+          source: id ? source : null,
+          countsSummary: formatCountsSummary(counts),
+          freq: appliedRow?.freq || 0,
+          empty: !id,
+          replacedManual: Boolean(prev && prev !== id),
+          keptManual: Boolean(prev && prev === id && mode !== "all"),
+        });
+      }
+    });
+
+    const staleIds = findStaleSquadDepthIds(previous, list);
+    const warnings = [];
+    if (staleIds.length) {
+      warnings.push(
+        `${staleIds.length} stale player id${staleIds.length === 1 ? "" : "s"} on the saved chart (not on this roster). Excluded from new suggestions.`,
+      );
+    }
+    return { depth: next, assignments, staleIds, warnings, mode, previous };
+  }
+
+  /** Preview helper — never persists. Same as fillDepthFromPositionHistory(..., { returnMeta: true }). */
+  function proposeDepthFromPositionHistory(depth, roster, countsByPlayer, opts = {}) {
+    return fillDepthFromPositionHistory(depth, roster, countsByPlayer, { ...opts, returnMeta: true });
   }
 
   /**
@@ -554,7 +864,17 @@
     scorePlayerForTag,
     clearDepthPicks,
     autoFillDepthFromRoster,
+    VALID_PLAYED_POSITION_TAGS,
+    normalizePlayedPositionTag,
+    isValidPlayedPositionTag,
+    buildPositionCountsFromRecords,
+    playedTotalFromCounts,
+    primaryTagFromCounts,
+    formatCountsSummary,
+    findStaleSquadDepthIds,
+    clearSelectedDepthPicks,
     fillDepthFromPositionHistory,
+    proposeDepthFromPositionHistory,
     seedDepthFromLineup,
   };
 })(typeof window !== "undefined" ? window : globalThis);

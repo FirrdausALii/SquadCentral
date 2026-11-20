@@ -1389,7 +1389,39 @@
     };
   }
 
+  /** Full XI tags (incl. GK) — same order as Matchweek / SofaScore slot mapping. */
+  const XI_FORMATION_TAGS = {
+    "4-3-3": ["GK", "LB", "CB", "CB", "RB", "CM", "DM", "CM", "LW", "CF", "RW"],
+    "4-2-3-1": ["GK", "LB", "CB", "CB", "RB", "CM", "CM", "LW", "AM", "RW", "CF"],
+    "4-4-2": ["GK", "LB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "CF", "CF"],
+    "4-1-4-1": ["GK", "LB", "CB", "CB", "RB", "DM", "LW", "AM", "AM", "RW", "CF"],
+    "4-3-1-2": ["GK", "LB", "CB", "CB", "RB", "CM", "DM", "CM", "AM", "CF", "CF"],
+    "4-2-2-2": ["GK", "LB", "CB", "CB", "RB", "DM", "DM", "AM", "AM", "CF", "CF"],
+    "4-4-1-1": ["GK", "LB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "AM", "CF"],
+    "3-4-3": ["GK", "CB", "CB", "CB", "LM", "CM", "CM", "RM", "LW", "CF", "RW"],
+    "3-4-2-1": ["GK", "CB", "CB", "CB", "LM", "CM", "CM", "RM", "AM", "AM", "CF"],
+    "3-5-2": ["GK", "CB", "CB", "CB", "LM", "CM", "DM", "CM", "RM", "CF", "CF"],
+    "3-4-1-2": ["GK", "CB", "CB", "CB", "LM", "CM", "CM", "RM", "AM", "CF", "CF"],
+    "3-3-2-2": ["GK", "CB", "CB", "CB", "LM", "CM", "RM", "AM", "AM", "CF", "CF"],
+    "3-4-3 Diamond": ["GK", "CB", "CB", "CB", "DM", "CM", "CM", "AM", "LW", "CF", "RW"],
+    "5-3-2": ["GK", "LB", "CB", "CB", "CB", "RB", "CM", "DM", "CM", "CF", "CF"],
+    "5-4-1": ["GK", "LB", "CB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "CF"],
+    "5-2-3": ["GK", "LB", "CB", "CB", "CB", "RB", "CM", "CM", "LW", "CF", "RW"],
+  };
+
+  function normalizeXiFormationKey(formation) {
+    const raw = String(formation ?? "").trim();
+    if (/diamond/i.test(raw)) return "3-4-3 Diamond";
+    const lines = raw
+      .split(/[^0-9]+/)
+      .map((n) => parseInt(n, 10))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    return lines.length ? lines.join("-") : raw;
+  }
+
   function lineupTagsForFormation(formation) {
+    const key = normalizeXiFormationKey(formation);
+    if (XI_FORMATION_TAGS[key]) return XI_FORMATION_TAGS[key].slice();
     const outfield =
       typeof global.SquadDepth !== "undefined" && typeof global.SquadDepth.defaultSlotTagsForFormation === "function"
         ? global.SquadDepth.defaultSlotTagsForFormation(formation)
@@ -1403,7 +1435,7 @@
         else tags.push(u || "CM");
       }
     } else {
-      tags.push("LB", "CB", "CB", "RB", "DM", "CM", "CM", "LW", "AM", "RW", "CF");
+      tags.push("LB", "CB", "CB", "RB", "CM", "CM", "LW", "AM", "RW", "CF");
     }
     while (tags.length < 11) tags.push("CM");
     return tags.slice(0, 11);
