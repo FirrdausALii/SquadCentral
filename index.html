@@ -18,6 +18,7 @@
     <link rel="apple-touch-icon" href="./logo.png" sizes="180x180" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="preload" href="./data.json" as="fetch" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link
       href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
@@ -26,11 +27,10 @@
       crossorigin="anonymous"
     />
     <link rel="stylesheet" href="./squad-central-dark-stadium.css?v=sidebar-close-1" />
-    <link rel="stylesheet" href="./styles.css?v=xfer-5" />
-    <link rel="stylesheet" href="./styles-home.css?v=club-ga-1" />
-    <link rel="stylesheet" href="./standings.css?v=mobi-1" />
-    <link rel="stylesheet" href="./lineups-pitch.css?v=lineup-view-7" />
-    <link rel="stylesheet" href="./styles-mobile.css?v=lineup-view-7" />
+    <link rel="stylesheet" href="./styles.css?v=pos-counts-2" />
+    <link rel="stylesheet" href="./styles-home.css?v=public-perf-5" />
+    <link rel="stylesheet" href="./lineups-pitch.css?v=mw-lineup-p2" />
+    <link rel="stylesheet" href="./styles-mobile.css?v=public-perf-6" />
     <link rel="stylesheet" href="./styles-inner.css?v=inner-6" />
     <link rel="stylesheet" href="./dropdowns.css?v=mobi-1" />
     <style>
@@ -38,6 +38,15 @@
       body { margin: 0; background: #080e1a; color: #c5d4e8; font-family: system-ui, sans-serif; }
       .reveal { opacity: 1; transform: none; }
       html.reveal-init .reveal:not(.is-visible) { opacity: 0; transform: translateY(8px); }
+      .home-clubstrip { min-height: 1400px; }
+      #homeStadiumShell { min-height: 640px; }
+      .home-hero__strip { min-height: 204px; }
+      .home-spotlight__card { min-width: 70%; min-height: 118px; }
+      @media (min-width: 376px) { .home-hero__strip { min-height: 196px; } }
+      @media (min-width: 520px) { .home-hero__strip { min-height: 188px; } .home-spotlight__card { min-width: 240px; } }
+      @media (min-width: 768px) { .home-clubstrip { min-height: 1008px; } }
+      @media (min-width: 1024px) { .home-clubstrip { min-height: 720px; } }
+      @media (min-width: 1280px) { .home-clubstrip { min-height: 576px; } }
     </style>
   </head>
   <body class="fc-app" data-page="home" tabindex="0">
@@ -65,7 +74,7 @@
             placeholder="Search…"
             autocomplete="off"
             spellcheck="false"
-            aria-label="Search players, clubs, and matches"
+            aria-label="Search players and clubs"
             aria-autocomplete="list"
             aria-controls="homeSearchResults"
             aria-expanded="false"
@@ -84,7 +93,8 @@
       <ul class="topbar-nav d-none" id="navbarMain" hidden>
         <li><a href="#main">Home</a></li>
         <li><a href="#squads">Squads</a></li>
-        <li><a href="#match-center">Match Center</a></li>
+        <li><a href="#squads" data-open-roster="list">Players</a></li>
+        <li><a href="#squads" data-open-roster="depth">Squad Depth</a></li>
         <li><a href="#transfers">Transfers</a></li>
       </ul>
 
@@ -113,14 +123,13 @@
           </span>
           <span class="home-tabbar__label">Squads</span>
         </a>
-        <a class="home-tabbar__tab" href="#match-center" data-nav-section="match-center">
+        <a class="home-tabbar__tab" href="#squads" data-nav-section="squads" data-open-roster="depth">
           <span class="home-tabbar__icon" aria-hidden="true">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="4" y="5" width="16" height="16" rx="2"/>
-              <path d="M8 9h8M8 13h5M16 13h.01"/>
+              <path d="M4 19V5M4 19h16M8 15v-4M12 15V8M16 15v-6"/>
             </svg>
           </span>
-          <span class="home-tabbar__label">Results</span>
+          <span class="home-tabbar__label">Depth</span>
         </a>
         <a class="home-tabbar__tab" href="#transfers" data-nav-section="transfers">
           <span class="home-tabbar__icon" aria-hidden="true">
@@ -143,13 +152,10 @@
           <a class="sidebar-item" href="#squads" data-sidebar-focus="playerSearch">Search players</a>
           <a class="sidebar-item" href="#squads" data-sidebar-focus="rosterPanel">Squad board</a>
         </div>
-        <div class="sidebar-panel" data-sidebar-panel="match-center" hidden>
-          <span class="sidebar-section-label">Match Center</span>
-          <p class="sidebar-context-lead">Browse gameweeks, results, and league tables.</p>
-          <a class="sidebar-item" href="#match-center" data-sidebar-focus="matchTabs">League filter</a>
-          <a class="sidebar-item" href="#match-center" data-sidebar-focus="matchList">Gameweek results</a>
-          <a class="sidebar-item" href="#match-center" data-sidebar-focus="miniStandings">Standings</a>
-          <a class="sidebar-item" href="#match-center" data-sidebar-focus="topScorers">Top scorers</a>
+        <div class="sidebar-panel" data-sidebar-panel="depth" hidden>
+          <span class="sidebar-section-label">Squad Depth</span>
+          <p class="sidebar-context-lead">Review formation depth from the current squad.</p>
+          <a class="sidebar-item" href="#squads" data-sidebar-focus="rosterPanel">Depth chart</a>
         </div>
         <div class="sidebar-panel" data-sidebar-panel="transfers" hidden>
           <span class="sidebar-section-label">Transfers</span>
@@ -223,25 +229,32 @@
                 <div class="home-rail__fade home-rail__fade--end" aria-hidden="true"></div>
               </div>
             </div>
-            <div class="home-filters__status" id="heroStripToggleMount" hidden>
-              <div class="home-hero__strip-toggle" role="tablist" aria-label="Match status" id="heroStripToggle"></div>
-            </div>
           </div>
 
-          <section class="home-hero__strip home-enter" aria-label="Matches">
+          <section class="home-hero__strip home-enter" aria-label="Recent transfers">
             <div class="home-hero__strip-head">
               <p class="home-hero__strip-crumb" id="heroStripCrumb">
                 <span class="home-hero__strip-league" id="heroFeaturedLeague">—</span>
                 <span class="home-hero__strip-crumb-sep" aria-hidden="true">·</span>
-                <span class="home-hero__strip-mw" id="heroMwMeta">—</span>
+                <span class="home-hero__strip-mw" id="heroMwMeta">Recent transfers</span>
               </p>
-              <a class="home-hero__strip-link home-hero__strip-link--center" href="#match-center">Match center →</a>
+              <a class="home-hero__strip-link home-hero__strip-link--center" href="#transfers">All transfers →</a>
             </div>
             <div class="home-spotlight__track-wrap" id="heroSpotlightWrap">
-              <div class="home-spotlight__track" id="heroSpotlight" aria-live="polite"></div>
+              <div class="home-spotlight__track" id="heroSpotlight" aria-live="polite" aria-busy="true">
+                <article class="home-spotlight__card home-spotlight__card--skeleton" aria-hidden="true">
+                  <span class="home-spotlight__skel"></span>
+                  <span class="home-spotlight__skel home-spotlight__skel--lg"></span>
+                  <span class="home-spotlight__skel home-spotlight__skel--md"></span>
+                </article>
+                <article class="home-spotlight__card home-spotlight__card--skeleton" aria-hidden="true">
+                  <span class="home-spotlight__skel"></span>
+                  <span class="home-spotlight__skel home-spotlight__skel--lg"></span>
+                  <span class="home-spotlight__skel home-spotlight__skel--md"></span>
+                </article>
+              </div>
               <div class="home-spotlight__fade home-spotlight__fade--end" aria-hidden="true"></div>
             </div>
-            <div class="home-spotlight__dots" id="heroSpotlightDots" role="tablist" aria-label="Match cards" hidden></div>
           </section>
 
           <section class="home-preview home-enter" aria-labelledby="heroClubsTitle">
@@ -257,9 +270,8 @@
           <div class="home-shell home-stadium" id="homeStadiumShell">
             <div class="home-main">
               <div class="home-bento home-enter">
-                  <div class="home-bento__view-toggle" role="tablist" aria-label="Team and standings">
+                  <div class="home-bento__view-toggle" role="tablist" aria-label="Club snapshot">
                     <button type="button" class="home-bento__view-tab is-active" role="tab" aria-selected="true" data-bento-view="team">Team</button>
-                    <button type="button" class="home-bento__view-tab" role="tab" aria-selected="false" data-bento-view="table">Standings</button>
                   </div>
 
                   <div class="home-bento__spotlight" data-bento-panel="team">
@@ -282,19 +294,17 @@
                       </div>
 
                       <div class="spotlight-hub-strip" aria-label="Club snapshot" id="featuredHubStrip">
-                        <div class="spotlight-hub-stat" id="featuredPosStat">
-                          <span class="spotlight-hub-stat__value" id="featuredPos">—</span>
-                          <span class="spotlight-hub-stat__label">Pos</span>
-                          <span class="spotlight-hub-stat__note" id="featuredPosNote" hidden></span>
-                        </div>
-                        <div class="spotlight-hub-stat" id="featuredPtsStat">
-                          <span class="spotlight-hub-stat__value" id="featuredPts">—</span>
-                          <span class="spotlight-hub-stat__label" id="featuredPtsLabel">Pts</span>
-                          <span class="spotlight-hub-stat__note" id="featuredPtsNote" hidden></span>
-                        </div>
                         <div class="spotlight-hub-stat">
                           <span class="spotlight-hub-stat__value" id="featuredSquad">—</span>
                           <span class="spotlight-hub-stat__label">Squad</span>
+                        </div>
+                        <div class="spotlight-hub-stat">
+                          <span class="spotlight-hub-stat__value" id="featuredFormationHub">—</span>
+                          <span class="spotlight-hub-stat__label">Formation</span>
+                        </div>
+                        <div class="spotlight-hub-stat">
+                          <span class="spotlight-hub-stat__value" id="featuredDutyHub">—</span>
+                          <span class="spotlight-hub-stat__label">On duty</span>
                         </div>
                       </div>
 
@@ -308,12 +318,12 @@
                           <span class="label">Stadium</span>
                         </div>
                         <div class="player-stat-item">
-                          <span class="value spotlight-stat-text" id="featuredTopScorer">—</span>
-                          <span class="label">Top scorer</span>
+                          <span class="value spotlight-stat-text" id="featuredCity">—</span>
+                          <span class="label">City</span>
                         </div>
                         <div class="player-stat-item">
-                          <span class="value spotlight-stat-text" id="featuredTopAssist">—</span>
-                          <span class="label">Top assist</span>
+                          <span class="value spotlight-stat-text" id="featuredLeagueName">—</span>
+                          <span class="label">League</span>
                         </div>
                       </div>
 
@@ -328,27 +338,14 @@
                     </div>
                   </div>
 
-                  <div class="home-bento__table" data-bento-panel="table">
-                    <div class="card table-card home-panel-card" aria-label="League table preview">
+                  <div class="home-bento__table" data-bento-panel="transfers">
+                    <div class="card table-card home-panel-card" aria-label="Latest transfer movements">
                       <div class="table-card__head">
                         <div class="table-card__title-row">
-                          <h3 class="panel-title table-card__title" id="heroStandingsTitle">Table</h3>
-                          <div class="table-card__actions">
-                            <button
-                              type="button"
-                              class="table-card__expand"
-                              id="heroStandingsExpand"
-                              aria-pressed="false"
-                              aria-controls="heroStandings"
-                              title="Show wins, draws, losses, and goal difference"
-                            >
-                              <span class="table-card__expand-icon" aria-hidden="true"></span>
-                              <span class="table-card__expand-label">Full stats</span>
-                            </button>
-                          </div>
+                          <h3 class="panel-title table-card__title">Latest transfers</h3>
                         </div>
                       </div>
-                      <div id="heroStandings">Loading…</div>
+                      <div id="heroTransfers">Select a league to view recent movements.</div>
                     </div>
                   </div>
               </div>
@@ -356,54 +353,8 @@
           </div>
         </section>
 
-        <!-- Match Center / Results -->
-        <section id="match-center" class="section reveal" aria-label="Results">
-          <div class="card mb-4 mc-league-card">
-            <div class="league-tabs" aria-label="League filter tabs" id="matchTabs"></div>
-          </div>
-
-          <div class="card mb-4 mw-panel" style="padding: 0; overflow: hidden">
-            <div class="matchweek-head">
-              <div class="mw-nav-bar" id="mwNavBar">
-                <button type="button" class="mw-nav" id="mwPrev" aria-label="Previous matchday">‹</button>
-                <div class="mw-nav-bar__center min-w-0">
-                  <p class="mw-nav-bar__summary" id="mwSummary">
-                    <span id="mwTitle">Matchweek —</span>
-                    <span class="mw-nav-bar__sep" aria-hidden="true">·</span>
-                    <span id="mwDateTitle">—</span>
-                    <span class="mw-nav-bar__sep" aria-hidden="true">·</span>
-                    <span id="mwDateMeta">—</span>
-                  </p>
-                  <p class="mw-range mw-nav-bar__range" id="mwRange" hidden>—</p>
-                </div>
-                <button type="button" class="mw-nav" id="mwNext" aria-label="Next matchday">›</button>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm share-btn mw-nav-bar__share"
-                  id="shareGameweekBtn"
-                  aria-label="Share gameweek image"
-                >
-                  Share
-                </button>
-              </div>
-            </div>
-            <div class="mw-list" id="matchList" aria-label="Matchweek results"></div>
-          </div>
-
-          <div class="grid-2">
-            <div id="miniStandings" aria-label="League standings">Loading…</div>
-            <div class="card mini-card" style="padding: 0; overflow: hidden" aria-label="Top scorers">
-              <div class="mini-card-head mini-card-head--scorers">
-                <h3 class="panel-title mb-0">Top Scorer</h3>
-                <div class="lineup-toggle mc-stat-toggle" role="tablist" aria-label="Goals or assists">
-                  <button type="button" class="lineup-toggle-btn is-active active" data-scorer-stat="goals" role="tab" aria-selected="true">Goals</button>
-                  <button type="button" class="lineup-toggle-btn" data-scorer-stat="assists" role="tab" aria-selected="false">Assists</button>
-                </div>
-              </div>
-              <div class="mini-body--flush" id="topScorers">Loading…</div>
-            </div>
-          </div>
-        </section>
+        <!-- Match Center removed in SquadCentral 2.0 -->
+        <section id="match-center" class="section d-none" hidden aria-hidden="true"></section>
 
         <!-- Transfers -->
         <section id="transfers" class="section reveal" aria-label="Transfers">
@@ -626,17 +577,21 @@
       defer
     ></script>
     <script src="./firebase-config.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-    <script src="./firebase-sync.js?v=split-1"></script>
-    <script src="./data-store.js?v=orphan-pos-1"></script>
-    <script src="./nationality-flags.js?v=lineup-view-7"></script>
-    <script src="./squad-depth.js?v=form-3322-3"></script>
-    <script src="./national-duty.js?v=duty-sort-1"></script>
-    <script src="./share-image.js?v=lineup11-2"></script>
-    <script src="./share-report.js?v=share-report-3"></script>
-    <script src="./app.js?v=form-3322-4" defer></script>
+    <script>
+      /* Public v2 reads data.json. Load Firebase only when publishing is enabled. */
+      if (window.FC_FIREBASE_CONFIG && window.FC_FIREBASE_CONFIG.enabled) {
+        document.write('<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"><\/script>');
+        document.write('<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"><\/script>');
+        document.write('<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"><\/script>');
+        document.write('<script src="./firebase-sync.js?v=split-1"><\/script>');
+      }
+    </script>
+    <script src="./data-store.js?v=public-perf-2" defer></script>
+    <script src="./nationality-flags.js?v=lineup-view-7" defer></script>
+    <script src="./squad-depth.js?v=pos-counts-2" defer></script>
+    <script src="./national-duty.js?v=duty-sort-1" defer></script>
+    <script src="./app.js?v=public-perf-4" defer></script>
+    <script src="./v2-runtime.js?v=public-perf-4" defer></script>
     <script>
       document.addEventListener("fc-data-missing", () => {
         const msg =

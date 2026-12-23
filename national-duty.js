@@ -39,6 +39,44 @@
     return new Set(normalizeNationalDuty(entries).map((e) => e.playerId));
   }
 
+  /**
+   * Move a player's duty entry from one club list to another after a roster transfer.
+   * Preserves country/note/until. Does not invent caps or appearances.
+   * Does not treat transfer as return from duty.
+   * Returns { fromDuty, toDuty, moved, entry }.
+   */
+  function migrateDutyOnClubTransfer(fromDuty, toDuty, playerId) {
+    const id = String(playerId ?? "").trim();
+    const fromList = normalizeNationalDuty(fromDuty);
+    const toList = normalizeNationalDuty(toDuty);
+    if (!id) {
+      return { fromDuty: fromList, toDuty: toList, moved: false, entry: null };
+    }
+    const idx = fromList.findIndex((e) => e.playerId === id);
+    if (idx < 0) {
+      return { fromDuty: fromList, toDuty: toList, moved: false, entry: null };
+    }
+    const entry = { ...fromList[idx] };
+    const nextFrom = fromList.filter((_, i) => i !== idx);
+    const already = toList.some((e) => e.playerId === id);
+    const nextTo = already
+      ? toList.map((e) => (e.playerId === id ? { ...e, country: e.country || entry.country, note: e.note || entry.note, until: e.until || entry.until } : e))
+      : normalizeNationalDuty([...toList, entry]);
+    return { fromDuty: nextFrom, toDuty: nextTo, moved: true, entry };
+  }
+
+  /** Find duty entry for a player across teams (first hit). */
+  function findDutyEntryForPlayer(teams, playerId) {
+    const id = String(playerId ?? "").trim();
+    if (!id || !Array.isArray(teams)) return null;
+    for (const team of teams) {
+      const entries = normalizeNationalDuty(team?.nationalDuty);
+      const hit = entries.find((e) => e.playerId === id);
+      if (hit) return { teamId: team.id, entry: hit };
+    }
+    return null;
+  }
+
   /** Blank countries sort last. */
   function compareCountryName(a, b) {
     const ca = String(a ?? "").trim();
@@ -126,6 +164,8 @@
     normalizeNationalDuty,
     validateNationalDuty,
     dutyPlayerIds,
+    migrateDutyOnClubTransfer,
+    findDutyEntryForPlayer,
     compareCountryName,
     sortEntriesByCountry,
     normalizeIsoDate,

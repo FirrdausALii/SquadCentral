@@ -249,6 +249,39 @@
     Wales: "gb-wls",
     Zambia: "zm",
     Zimbabwe: "zw",
+    Angola: "ao",
+    Azerbaijan: "az",
+    Bahrain: "bh",
+    Benin: "bj",
+    "Brunei Darussalam": "bn",
+    Brunei: "bn",
+    Burundi: "bi",
+    Cambodia: "kh",
+    "Central African Republic": "cf",
+    Comoros: "km",
+    Congo: "cg",
+    "Republic of the Congo": "cg",
+    "Equatorial Guinea": "gq",
+    Guadeloupe: "gp",
+    Guatemala: "gt",
+    "Korea, South": "kr",
+    Liberia: "lr",
+    Martinique: "mq",
+    Mongolia: "mn",
+    Myanmar: "mm",
+    Burma: "mm",
+    Namibia: "na",
+    Niger: "ne",
+    Panama: "pa",
+    Philippines: "ph",
+    "Sierra Leone": "sl",
+    Singapore: "sg",
+    Suriname: "sr",
+    Tanzania: "tz",
+    Thailand: "th",
+    "The Gambia": "gm",
+    "Timor-Leste": "tl",
+    "East Timor": "tl",
   };
 
   const learned = Object.create(null);
@@ -258,6 +291,7 @@
     return String(s ?? "")
       .trim()
       .toLowerCase()
+      .replace(/[\u2018\u2019\u201B\u2032`´]/g, "'")
       .replace(/\s+/g, " ");
   }
 
@@ -269,6 +303,7 @@
     "south korea": "korea",
     "korea republic": "korea",
     "korea south": "korea",
+    "korea, south": "korea",
     usa: "united states",
     uae: "united arab emirates",
     "cote d'ivoire": "ivory coast",
@@ -284,6 +319,12 @@
     "great britain": "united kingdom",
     britain: "united kingdom",
     "north ireland": "northern ireland",
+    "the gambia": "gambia",
+    brunei: "brunei darussalam",
+    "congo-brazzaville": "congo",
+    "republic of congo": "congo",
+    burma: "myanmar",
+    "east timor": "timor-leste",
   };
 
   function resolveNationalityKey(nationality) {
@@ -324,13 +365,19 @@
     return "";
   }
 
-  function getIsoCode(nationality) {
-    const key = resolveNationalityKey(nationality);
+  function lookupIsoCode(key) {
     if (!key) return "";
     for (const [name, code] of Object.entries(ISO_CODES)) {
       if (normalize(name) === key) return code;
     }
     return "";
+  }
+
+  function getIsoCode(nationality) {
+    const raw = normalize(nationality);
+    if (!raw) return "";
+    const key = resolveNationalityKey(nationality);
+    return lookupIsoCode(key) || lookupIsoCode(raw);
   }
 
   function getFlagImageUrl(nationality, width = 40) {

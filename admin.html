@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en" data-bs-theme="dark">
   <head>
     <meta charset="UTF-8" />
@@ -7,7 +7,7 @@
     <meta name="theme-color" content="#080e1a" />
     <meta name="msapplication-TileColor" content="#080e1a" />
     <meta name="apple-mobile-web-app-title" content="Squad Central Admin" />
-    <title>Squad Central â€” Admin</title>
+    <title>Squad Central — Admin</title>
     <link rel="icon" type="image/svg+xml" href="./brand-mark.svg" />
     <link rel="icon" type="image/png" href="./logo.png" sizes="32x32" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.svg" />
@@ -22,9 +22,9 @@
       crossorigin="anonymous"
     />
     <link rel="stylesheet" href="./squad-central-dark-stadium.css?v=rebrand-3" />
-    <link rel="stylesheet" href="./lineups-pitch.css?v=mobi-3" />
+    <link rel="stylesheet" href="./lineups-pitch.css?v=mw-lineup-p2" />
     <link rel="stylesheet" href="./dropdowns.css?v=rebrand-2" />
-    <link rel="stylesheet" href="./admin.css?v=pos-search-1" />
+    <link rel="stylesheet" href="./admin.css?v=admin-responsive-4" />
   </head>
   <body data-page="admin">
     <script>
@@ -39,7 +39,7 @@
     </script>
     <div id="seedLoading" class="admin-seed-loading admin-hidden" role="status">
       <span class="admin-seed-spinner" aria-hidden="true"></span>
-      <span>Loading squad dataâ€¦</span>
+      <span>Loading squad data…</span>
     </div>
 
     <div id="loginView" class="admin-login-screen">
@@ -62,7 +62,7 @@
       <header class="login-topbar container-fluid px-3 px-sm-4">
         <div class="login-topbar-inner d-flex align-items-center justify-content-between gap-2">
           <a class="login-back flex-shrink-0" href="./index.html">
-            <span class="login-back-ico" aria-hidden="true">â†</span>
+            <span class="login-back-ico" aria-hidden="true">←</span>
             <span class="login-back-text d-none d-sm-inline">Back to Squad Central</span>
             <span class="login-back-text d-sm-none">Back</span>
           </a>
@@ -140,11 +140,11 @@
               </div>
               <p class="login-eyebrow">Private console</p>
               <h1 class="login-title">Squad Central <span>Admin</span></h1>
-              <p class="login-lead">Edit squads, matchweeks, scores, and lineups. Changes stay on this device until you export <code>data.json</code>.</p>
+              <p class="login-lead">Edit teams, players, squad depth, and transfers. Changes stay on this device until you export <code>data.json</code>.</p>
               <ul class="login-features">
-                <li><span class="login-feature-dot"></span> Matchweek &amp; fixtures</li>
                 <li><span class="login-feature-dot"></span> Teams &amp; players</li>
-                <li><span class="login-feature-dot"></span> Standings, scorers &amp; transfers</li>
+                <li><span class="login-feature-dot"></span> Squad depth &amp; national duty</li>
+                <li><span class="login-feature-dot"></span> Transfers &amp; data management</li>
               </ul>
             </div>
           </aside>
@@ -175,18 +175,18 @@
       <div class="admin-shell container-fluid container-xl px-3 px-sm-4 pb-4 pb-lg-5">
         <header class="admin-page-head mb-3 mb-lg-4">
           <h1 class="admin-top-title mb-1">Squad Central Admin</h1>
-          <p class="admin-muted admin-top-lead mb-0">Edit squads, matchweek, standings, scorers &amp; transfers â€” saved locally.</p>
+          <p class="admin-muted admin-top-lead mb-0">Edit teams, players, squad depth and transfers — saved locally as fc_data_v2.</p>
         </header>
 
         <div class="admin-nav-wrap mb-3 mb-lg-4">
           <button type="button" class="admin-nav-arrow admin-nav-arrow--prev" id="adminNavPrev" aria-label="Scroll tabs left" disabled>
-            <span aria-hidden="true">â€¹</span>
+            <span aria-hidden="true">‹</span>
           </button>
           <div class="admin-nav-scroll">
             <nav class="admin-nav" id="adminNav" aria-label="Admin sections"></nav>
           </div>
           <button type="button" class="admin-nav-arrow admin-nav-arrow--next" id="adminNavNext" aria-label="Scroll tabs right">
-            <span aria-hidden="true">â€º</span>
+            <span aria-hidden="true">›</span>
           </button>
         </div>
 
@@ -201,23 +201,15 @@
     <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
     <script src="./firebase-sync.js?v=split-1"></script>
-    <script src="./phase82-reconciliation.js?v=src-83c"></script>
-    <script src="./phase83a-match-recovery.js?v=src-83c"></script>
-    <script src="./phase83b-provenance-audit.js?v=src-83c"></script>
-    <script src="./phase83c-source-conflict-resolution.js?v=src-83c"></script>
-    <script src="./data-store.js?v=orphan-pos-1"></script>
-    <script src="./nationality-flags.js?v=togo-flag-1"></script>
-    <script src="./squad-depth.js?v=form-3322-3"></script>
-    <script src="./national-duty.js?v=duty-sort-1"></script>
+    <script src="./data-store.js?v=pos-counts-4"></script>
+    <script src="./nationality-flags.js?v=admin-flags-1"></script>
+    <script src="./squad-depth.js?v=pos-counts-2"></script>
+    <script src="./national-duty.js?v=ml-tr-nd-p3"></script>
     <script src="./transfermarkt-teams.js?v=tm-upgrades-1"></script>
-    <script src="./transfermarkt-sync.js?v=form-3322-3"></script>
-    <script src="./sofascore-sync.js?v=gw-goals-1"></script>
-    <script src="./phase9a-matchweek.js?v=phase9a"></script>
-    <script src="./phase9b-players.js?v=phase9b"></script>
-    <script src="./phase9c-player-profile.js?v=phase9c"></script>
-    <script src="./phase9d-integration.js?v=phase9d"></script>
-    <script src="./app.js?v=form-3322-4"></script>
-    <script src="./admin.js?v=pos-search-1"></script>
+    <script src="./transfermarkt-sync.js?v=mw-ss-accuracy-p3"></script>
+    <script src="./app.js?v=pos-counts-2"></script>
+    <script src="./admin.js?v=admin-responsive-3"></script>
+    <script src="./v2-runtime.js?v=pos-counts-2"></script>
     <script
       src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"
       integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz"

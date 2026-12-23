@@ -1,9 +1,16 @@
 /**
- * Squad Central — data layer.
- * Load order: app.js seed → Firestore (optional) → data.json → localStorage (local admin edits).
+ * Squad Central 2.0 — data layer.
+ * Active key: fc_data_v2. Legacy fc_data_v1 is detected only; never auto-deleted.
+ * Load order: app.js seed → data.json → localStorage / IndexedDB (Admin prefers local).
+ * If localStorage quota is exhausted by leftover fc_data_v1, Admin still persists fc_data_v2 in IndexedDB.
+ * Firebase publishing is disabled in 2.0 until player sharding exists.
  */
 (function (global) {
-  const STORAGE_KEY = "fc_data_v1";
+  const STORAGE_KEY = "fc_data_v2";
+  const LEGACY_STORAGE_KEY = "fc_data_v1";
+  const IDB_NAME = "squadcentral_admin";
+  const IDB_STORE = "persist";
+  const SCHEMA_VERSION = 2;
   const AUTH_KEY = "fc_admin_session";
   const PIN_KEY = "fc_admin_pin";
   // Fallback only — never surface this value in UI copy or error messages.
@@ -14,6 +21,8 @@
 
   let state = null;
   let seedSnapshot = null;
+  let persistChain = Promise.resolve();
+  let lastDurableError = null;
   /** Lazy in-memory indexes for playerMatchPositions (never persisted). */
   let playerMatchPositionIndex = null;
   let lastSaveError = null;
@@ -37,33 +46,114 @@
   function defaultLeagueMeta() {
     const dutyWindow = { nationalDutyFrom: "", nationalDutyUntil: "" };
     return {
-      epl: {
-        matchweek: 36,
-        matchweekTitle: "Matchweek 36",
-        dateRange: "Saturday 9 May – Tuesday 12 May",
-        ...dutyWindow,
-      },
-      laliga: {
-        matchweek: 36,
-        matchweekTitle: "Matchweek 36",
-        dateRange: "Saturday 10 May – Tuesday 12 May",
-        ...dutyWindow,
-      },
-      seriea: {
-        matchweek: 36,
-        matchweekTitle: "Matchweek 36",
-        dateRange: "Saturday 9 May – Tuesday 12 May",
-        ...dutyWindow,
-      },
-      bundesliga: { matchweek: 1, dateRange: "Set date range in admin", ...dutyWindow },
-      ligue1: { matchweek: 1, dateRange: "Set date range in admin", ...dutyWindow },
-      msl: { matchweek: 1, dateRange: "Set date range in admin", ...dutyWindow },
-      worldcup: {
-        matchweek: 1,
-        matchweekTitle: "Group Stage",
-        dateRange: "Set date range in admin",
-        ...dutyWindow,
-      },
+      epl: { ...dutyWindow },
+      laliga: { ...dutyWindow },
+      seriea: { ...dutyWindow },
+      bundesliga: { ...dutyWindow },
+      ligue1: { ...dutyWindow },
+      msl: { ...dutyWindow },
+      worldcup: { ...dutyWindow },
+    };
+  }
+
+  function slimLeagueMeta(leagueMeta) {
+    const src = leagueMeta && typeof leagueMeta === "object" ? leagueMeta : {};
+    const out = { ...defaultLeagueMeta() };
+    for (const [lid, meta] of Object.entries(src)) {
+      out[lid] = {
+        nationalDutyFrom: meta?.nationalDutyFrom ?? out[lid]?.nationalDutyFrom ?? "",
+        nationalDutyUntil: meta?.nationalDutyUntil ?? out[lid]?.nationalDutyUntil ?? "",
+      };
+    }
+    return out;
+  }
+
+  function isLegacyV1Payload(parsed) {
+    if (!parsed || typeof parsed !== "object") return false;
+    if (Number(parsed.version) === 1) return true;
+    if (Array.isArray(parsed.matches) && parsed.matches.length) return true;
+    if (Array.isArray(parsed.playerMatchPositions) && parsed.playerMatchPositions.length) return true;
+    return false;
+  }
+
+  const PLAYER_POSITION_COUNT_TAGS = ["GK", "CB", "LB", "RB", "DM", "CM", "AM", "LM", "RM", "LW", "RW", "CF"];
+
+  function normalizePlayedPositionCountTag(tag) {
+    const rawTag = String(tag ?? "").trim().toUpperCase();
+    if (!rawTag) return "";
+    if (rawTag === "ST") return "CF";
+    if (rawTag === "CDM") return "DM";
+    if (rawTag === "CAM") return "AM";
+    return PLAYER_POSITION_COUNT_TAGS.includes(rawTag) ? rawTag : "";
+  }
+
+  function normalizePositionCounts(raw) {
+    const next = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return next;
+    for (const [key, value] of Object.entries(raw)) {
+      const tag = normalizePlayedPositionCountTag(key);
+      if (!tag) continue;
+      const n = Math.trunc(Number(value));
+      if (!Number.isFinite(n) || n <= 0) continue;
+      next[tag] = Math.min(999, (next[tag] || 0) + n);
+    }
+    return next;
+  }
+
+  function applyPlayerPositionCounts(player) {
+    if (!player || typeof player !== "object") return player;
+    const counts = normalizePositionCounts(player.positionCounts);
+    if (Object.keys(counts).length) player.positionCounts = counts;
+    else delete player.positionCounts;
+    return player;
+  }
+
+  function stripMatchEraFields(raw) {
+    const next = clone(raw || {});
+    delete next.matches;
+    delete next.playerMatchPositions;
+    delete next.miniStandings;
+    delete next.topScorers;
+    delete next._mergeMeta;
+    if (Array.isArray(next.players)) next.players = next.players.map((player) => applyPlayerPositionCounts({ ...player }));
+    if (next.leagueMeta) next.leagueMeta = slimLeagueMeta(next.leagueMeta);
+    if (next.deleted && typeof next.deleted === "object") {
+      next.deleted = {
+        leagues: clone(next.deleted.leagues ?? []),
+        teams: clone(next.deleted.teams ?? []),
+        players: clone(next.deleted.players ?? []),
+      };
+    }
+    next.version = SCHEMA_VERSION;
+    return next;
+  }
+
+  function attachRuntimeCompatArrays(target) {
+    if (!target) return target;
+    if (!Array.isArray(target.matches)) target.matches = [];
+    if (!Array.isArray(target.playerMatchPositions)) target.playerMatchPositions = [];
+    if (!Array.isArray(target.miniStandings)) target.miniStandings = [];
+    if (!Array.isArray(target.topScorers)) target.topScorers = [];
+    return target;
+  }
+
+  function serializeV2State(src) {
+    const slim = stripMatchEraFields(src);
+    return {
+      version: SCHEMA_VERSION,
+      dataRevision: src?.dataRevision ?? slim.dataRevision ?? 0,
+      publishedAt: src?.publishedAt ?? slim.publishedAt,
+      leagues: slim.leagues ?? [],
+      heroLeagueTabs: slim.heroLeagueTabs ?? [],
+      leagueUi: slim.leagueUi ?? {},
+      leagueFeatures: slim.leagueFeatures ?? {},
+      leagueStadiums: slim.leagueStadiums ?? {},
+      teams: slim.teams ?? [],
+      players: slim.players ?? [],
+      transfers: slim.transfers ?? [],
+      leagueMeta: slimLeagueMeta(slim.leagueMeta ?? {}),
+      nationalDutyWindow: readDutyWindow(slim.nationalDutyWindow),
+      deleted: emptyTombstones(slim.deleted),
     };
   }
 
@@ -109,9 +199,10 @@
   }
 
   function buildStateFromSeed(seed) {
-    return {
-      version: 1,
+    const built = {
+      version: SCHEMA_VERSION,
       dataRevision: seed.dataRevision ?? 0,
+      publishedAt: seed.publishedAt,
       leagues: clone(seed.leagues ?? []),
       heroLeagueTabs: clone(seed.heroLeagueTabs ?? []),
       leagueUi: clone(seed.leagueUi ?? {}),
@@ -119,15 +210,12 @@
       leagueStadiums: clone(seed.leagueStadiums ?? {}),
       teams: clone(seed.teams ?? []),
       players: clone(seed.players ?? []),
-      matches: clone(seed.matches ?? []),
-      miniStandings: clone(seed.miniStandings ?? []),
-      topScorers: clone(seed.topScorers ?? []),
       transfers: normalizeTransfersList(seed.transfers ?? []),
-      leagueMeta: { ...defaultLeagueMeta(), ...(seed.leagueMeta ?? {}) },
+      leagueMeta: slimLeagueMeta(seed.leagueMeta ?? {}),
       nationalDutyWindow: readDutyWindow(seed.nationalDutyWindow),
-      playerMatchPositions: clone(seed.playerMatchPositions ?? []),
       deleted: emptyTombstones(seed.deleted),
     };
+    return attachRuntimeCompatArrays(built);
   }
 
   /** Tombstones record ids removed in admin so published data can't resurrect them. */
@@ -136,13 +224,12 @@
       leagues: clone(src?.leagues ?? []),
       teams: clone(src?.teams ?? []),
       players: clone(src?.players ?? []),
-      matches: clone(src?.matches ?? []),
     };
   }
 
   function ensureTombstones() {
     if (!state.deleted) state.deleted = emptyTombstones();
-    for (const k of ["leagues", "teams", "players", "matches"]) {
+    for (const k of ["leagues", "teams", "players"]) {
       if (!Array.isArray(state.deleted[k])) state.deleted[k] = [];
     }
     return state.deleted;
@@ -163,9 +250,9 @@
 
   function mergeState(base, patch) {
     if (!patch) return clone(base);
-    return {
+    return attachRuntimeCompatArrays({
       ...base,
-      ...patch,
+      ...stripMatchEraFields({ ...base, ...patch }),
       dataRevision: patch.dataRevision ?? base.dataRevision ?? 0,
       leagues: patch.leagues ?? base.leagues,
       heroLeagueTabs: patch.heroLeagueTabs ?? base.heroLeagueTabs,
@@ -174,24 +261,20 @@
       leagueStadiums: patch.leagueStadiums ?? base.leagueStadiums ?? {},
       teams: patch.teams ?? base.teams,
       players: patch.players ?? base.players,
-      matches: patch.matches ?? base.matches,
-      miniStandings: patch.miniStandings ?? base.miniStandings,
-      topScorers: patch.topScorers ?? base.topScorers,
       transfers: patch.transfers ?? base.transfers,
-      leagueMeta: { ...base.leagueMeta, ...(patch.leagueMeta ?? {}) },
+      leagueMeta: slimLeagueMeta({ ...(base.leagueMeta || {}), ...(patch.leagueMeta ?? {}) }),
       nationalDutyWindow: readDutyWindow(patch.nationalDutyWindow ?? base.nationalDutyWindow),
-      playerMatchPositions: Array.isArray(patch.playerMatchPositions)
-        ? clone(patch.playerMatchPositions)
-        : clone(base.playerMatchPositions ?? []),
       deleted: emptyTombstones(patch.deleted ?? base.deleted),
-    };
+    });
   }
 
   async function fetchPublishedDataOnce() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
-      const res = await fetch(`${DATA_JSON_PATH}?v=${Date.now()}`, { cache: "no-store", signal: controller.signal });
+      // Revalidate with the host (ETag / Last-Modified) so repeat visits stay fast
+      // and a newly published revision is not hidden behind a long-lived cache.
+      const res = await fetch(DATA_JSON_PATH, { cache: "no-cache", signal: controller.signal });
       if (!res.ok) return null;
       return await res.json();
     } catch (err) {
@@ -239,20 +322,155 @@
 
   async function fetchPublishedData() {
     if (global.location?.protocol === "file:") return null;
-    const [jsonData, firebaseData] = await Promise.all([
-      fetchPublishedDataFromJson(),
-      fetchPublishedFromFirebase(),
-    ]);
-    return pickNewerPublished(firebaseData, jsonData);
+    const jsonData = await fetchPublishedDataFromJson();
+    if (jsonData && isLegacyV1Payload(jsonData)) {
+      console.warn("Squad Central 2.0 ignored a legacy v1 published snapshot.");
+      return null;
+    }
+    return jsonData;
+  }
+
+  function parseSavedState(raw) {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (isLegacyV1Payload(parsed) || Number(parsed.version) !== SCHEMA_VERSION) return null;
+      return attachRuntimeCompatArrays(stripMatchEraFields(parsed));
+    } catch {
+      return null;
+    }
   }
 
   function loadFromStorage() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return null;
-      return JSON.parse(raw);
+      return parseSavedState(localStorage.getItem(STORAGE_KEY));
     } catch {
       return null;
+    }
+  }
+
+  function openPersistDb() {
+    return new Promise((resolve, reject) => {
+      if (!global.indexedDB) {
+        reject(new Error("indexedDB unavailable"));
+        return;
+      }
+      const req = global.indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("indexedDB open failed"));
+    });
+  }
+
+  async function readIndexedDbRaw() {
+    const db = await openPersistDb();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(STORAGE_KEY);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => reject(req.error || new Error("indexedDB read failed"));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  async function writeIndexedDbRaw(json) {
+    const db = await openPersistDb();
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put(json, STORAGE_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("indexedDB write failed"));
+        tx.onabort = () => reject(tx.error || new Error("indexedDB write aborted"));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  function queueIndexedDbWrite(json) {
+    persistChain = persistChain
+      .then(() => writeIndexedDbRaw(json))
+      .then(() => {
+        lastDurableError = null;
+      })
+      .catch((err) => {
+        lastDurableError = {
+          at: new Date().toISOString(),
+          name: err?.name || "Error",
+          message: String(err?.message || err),
+        };
+      });
+    return persistChain;
+  }
+
+  async function loadSavedState() {
+    const fromLocal = loadFromStorage();
+    if (isPublicSite()) return fromLocal;
+    let fromIdb = null;
+    try {
+      fromIdb = parseSavedState(await readIndexedDbRaw());
+    } catch (err) {
+      console.warn("IndexedDB dataset read failed:", err?.message || err);
+    }
+    if (!fromLocal) return fromIdb;
+    if (!fromIdb) return fromLocal;
+    return (fromIdb.dataRevision ?? 0) > (fromLocal.dataRevision ?? 0) ? fromIdb : fromLocal;
+  }
+
+  async function flushPersist() {
+    if (isPublicSite()) return { ok: true, skipped: "public_site_does_not_persist" };
+    try {
+      await persistChain;
+    } catch {
+      /* queueIndexedDbWrite already records lastDurableError */
+    }
+    const local = loadFromStorage();
+    let idb = null;
+    try {
+      idb = parseSavedState(await readIndexedDbRaw());
+    } catch {
+      idb = null;
+    }
+    const currentRev = state?.dataRevision ?? 0;
+    const localOk = Boolean(local) && (local.dataRevision ?? 0) >= currentRev;
+    const idbOk = Boolean(idb) && (idb.dataRevision ?? 0) >= currentRev;
+    if (localOk || idbOk) {
+      return {
+        ok: true,
+        store: localOk && idbOk ? "localStorage+indexedDB" : localOk ? "localStorage" : "indexedDB",
+        localStorageOk: localOk,
+        indexedDBOk: idbOk,
+      };
+    }
+    return {
+      ok: false,
+      error: lastDurableError || lastSaveError || { message: "Could not persist fc_data_v2" },
+    };
+  }
+
+  function detectLegacyStorage() {
+    try {
+      const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (!raw) return { present: false };
+      const parsed = JSON.parse(raw);
+      return {
+        present: true,
+        bytes: raw.length,
+        version: parsed?.version ?? 1,
+        dataRevision: parsed?.dataRevision ?? 0,
+        players: Array.isArray(parsed?.players) ? parsed.players.length : 0,
+        teams: Array.isArray(parsed?.teams) ? parsed.teams.length : 0,
+        matches: Array.isArray(parsed?.matches) ? parsed.matches.length : 0,
+      };
+    } catch (err) {
+      return { present: true, error: String(err?.message || err) };
     }
   }
 
@@ -330,8 +548,31 @@
   }
 
   /**
+   * Lineup-derived appearance eligibility (FT / AET / PEN only).
+   * AWD / NS / LIVE / POSTP / cancelled are not automatic participation evidence.
+   * Keep in sync with app.js isFixtureEligibleForLineupAppearances.
+   */
+  const LINEUP_APPEARANCE_ELIGIBLE_STATUSES = new Set(["FT", "AET", "PEN"]);
+
+  function normalizeMatchStatusForLineupEligibility(status) {
+    const s = String(status ?? "NS").trim().toUpperCase() || "NS";
+    if (s === "HT") return "LIVE";
+    if (s === "POSTPONED") return "POSTP";
+    if (s === "CANCELLED" || s === "CANCELED") return "CANC";
+    if (s === "ABANDONED") return "ABD";
+    return s;
+  }
+
+  function isFixtureEligibleForLineupAppearances(match) {
+    return LINEUP_APPEARANCE_ELIGIBLE_STATUSES.has(
+      normalizeMatchStatusForLineupEligibility(match?.status),
+    );
+  }
+
+  /**
    * Club-scoped played position counts using the in-memory index.
    * Same rules as SquadDepth.buildPositionCountsFromRecords for a single player.
+   * Lineup-sourced rows count only when the fixture is appearance-eligible.
    */
   function buildIndexedPositionCountsForPlayer(playerId, teamId) {
     const id = String(playerId ?? "").trim();
@@ -340,11 +581,16 @@
     const seen = new Set();
     const idx = ensurePlayerMatchPositionIndex();
     const rows = clubId ? idx.byPlayerTeam.get(`${id}__${clubId}`) || [] : idx.byPlayer.get(id) || [];
+    const matchById = new Map((state.matches ?? []).map((m) => [m.id, m]));
     for (const row of rows) {
       if (!row || String(row.status ?? "").toLowerCase() !== "played") continue;
       const tag = String(row.position ?? "").trim().toUpperCase();
       if (!tag) continue;
       const matchId = String(row.matchId ?? "").trim();
+      if (positionRecordSource(row) === "lineup") {
+        const match = matchById.get(matchId);
+        if (!isFixtureEligibleForLineupAppearances(match)) continue;
+      }
       const dedupe = `${id}__${matchId || seen.size}`;
       if (seen.has(dedupe)) continue;
       seen.add(dedupe);
@@ -388,19 +634,29 @@
 
   function save() {
     if (!state) return { ok: false, error: "no_state" };
+    if (isPublicSite()) {
+      return { ok: true, skipped: "public_site_does_not_persist" };
+    }
     invalidatePlayerMatchPositionIndex();
+    const payload = serializeV2State(state);
+    const json = JSON.stringify(payload);
+    queueIndexedDbWrite(json);
     try {
-      const json = JSON.stringify(state);
       localStorage.setItem(STORAGE_KEY, json);
+      const roundTrip = localStorage.getItem(STORAGE_KEY);
+      if (roundTrip !== json) {
+        throw new Error("Persistence verification failed after write.");
+      }
       lastSaveError = null;
-      return { ok: true, bytes: json.length };
+      return { ok: true, bytes: json.length, store: "localStorage" };
     } catch (err) {
       lastSaveError = {
         at: new Date().toISOString(),
         name: err?.name || "Error",
         message: String(err?.message || err),
       };
-      return { ok: false, error: lastSaveError };
+      // Keep the in-memory edit. IndexedDB is the fallback when leftover fc_data_v1 fills localStorage.
+      return { ok: true, degraded: true, pendingDurable: true, store: "indexeddb_pending", error: lastSaveError };
     }
   }
 
@@ -968,43 +1224,52 @@
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { ok: false, errors: ["Backup is not a JSON object."], preview: null };
     }
-    const requiredArrays = ["leagues", "teams", "players", "matches"];
+    const requiredArrays = ["leagues", "teams", "players"];
     for (const key of requiredArrays) {
       if (parsed[key] != null && !Array.isArray(parsed[key])) errors.push(`Field "${key}" must be an array.`);
     }
-    if (parsed.playerMatchPositions != null && !Array.isArray(parsed.playerMatchPositions)) {
-      errors.push('Field "playerMatchPositions" must be an array when present.');
+    if (!Array.isArray(parsed.teams) || !Array.isArray(parsed.players)) {
+      errors.push("A v2 dataset must include teams[] and players[].");
     }
-    if (errors.length) return { ok: false, errors, preview: null };
+    const legacy = isLegacyV1Payload(parsed);
+    if (legacy) {
+      errors.push("Legacy v1 / match-era datasets cannot be imported directly. Use the controlled v1-to-v2 migration workflow.");
+    }
+    if (errors.length) return { ok: false, errors, preview: null, legacy };
+    let transferItems = 0;
+    for (const block of parsed.transfers || []) {
+      for (const key of TRANSFER_LIST_KEYS) transferItems += (block?.[key] || []).length;
+    }
     const preview = {
+      schemaVersion: parsed.version ?? SCHEMA_VERSION,
       dataRevision: parsed.dataRevision ?? 0,
       revisionLabel: formatRevisionLabel(parsed.dataRevision),
       leagues: (parsed.leagues || []).length,
       teams: (parsed.teams || []).length,
       players: (parsed.players || []).length,
-      matches: (parsed.matches || []).length,
-      playerMatchPositions: (parsed.playerMatchPositions || []).length,
       transfers: (parsed.transfers || []).length,
+      transferItems,
+      storageBytes: JSON.stringify(parsed).length,
       hasBackupMeta: Boolean(parsed._backupMeta),
       exportedAt: parsed._backupMeta?.exportedAt || null,
+      legacy: false,
     };
-    return { ok: true, errors: [], preview };
+    return { ok: true, errors: [], preview, legacy: false };
   }
 
   function exportBackupJson() {
     if (!state) throw new Error("No local state to export");
     const exportedAt = new Date().toISOString();
     const payload = {
-      ...clone(state),
+      ...serializeV2State(state),
       dataRevision: state.dataRevision ?? Date.now(),
       _backupMeta: {
-        kind: "fc_data_v1-backup",
+        kind: "fc_data_v2-backup",
         exportedAt,
         sourceRevision: state.dataRevision ?? 0,
-        positionCount: (state.playerMatchPositions || []).length,
         playerCount: (state.players || []).length,
-        matchCount: (state.matches || []).length,
-        storageBytes: estimateSerializedStateBytes(state),
+        teamCount: (state.teams || []).length,
+        storageBytes: estimateSerializedStateBytes(serializeV2State(state)),
       },
     };
     const json = JSON.stringify(payload, null, 2);
@@ -1016,7 +1281,7 @@
   }
 
   function exportJson() {
-    const payload = { ...state, dataRevision: Date.now() };
+    const payload = { ...serializeV2State(state), dataRevision: Date.now() };
     delete payload._backupMeta;
     return JSON.stringify(payload, null, 2);
   }
@@ -1029,13 +1294,17 @@
     if (options.requireConfirm && !options.confirmed) {
       return { ok: false, error: "confirmation_required", preview: check.preview };
     }
-    const clean = { ...parsed };
+    const previous = state ? clone(serializeV2State(state)) : null;
+    const clean = stripMatchEraFields({ ...parsed });
     delete clean._backupMeta;
     state = mergeState(seedSnapshot ?? buildStateFromSeed(clean), clean);
     invalidatePlayerMatchPositionIndex();
     ensureLeagueStadiums();
     touchRevision();
     const saved = save();
+    if (!saved.ok && previous) {
+      state = attachRuntimeCompatArrays(previous);
+    }
     if (!saved.ok) {
       throw new Error(
         `Import merged in memory but localStorage save failed: ${saved.error?.message || "quota or privacy error"}. Export a backup immediately if possible.`,
@@ -1054,14 +1323,9 @@
     const pubRev = publishedBase.dataRevision ?? 0;
     const savedRev = saved.dataRevision ?? 0;
     // Admin always prefers localStorage; public site uses revision unless preferLocal.
+    if (isLegacyV1Payload(saved)) return clone(publishedBase);
     if (options.preferLocal || savedRev > pubRev) return mergeState(publishedBase, saved);
-    const next = clone(publishedBase);
-    if (!Array.isArray(next.playerMatchPositions) || !next.playerMatchPositions.length) {
-      next.playerMatchPositions = clone(saved.playerMatchPositions ?? []);
-    }
-    state = next;
-    save();
-    return next;
+    return clone(publishedBase);
   }
 
   function collectLeagueStadiumsFromCatalog(leagueId) {
@@ -1071,16 +1335,11 @@
       const s = String(t.stadium ?? "").trim();
       if (s && s !== "—") names.add(s);
     }
-    for (const m of state.matches ?? []) {
-      if (m.leagueId !== leagueId) continue;
-      const s = String(m.stadium ?? "").trim();
-      if (s && s !== "—") names.add(s);
-    }
     return [...names].sort((a, b) => a.localeCompare(b));
   }
 
   /** Seed leagueStadiums from team/match data when a league has no list yet. */
-  function ensureLeagueStadiums() {
+  function ensureLeagueStadiums(opts = {}) {
     if (!state) return;
     if (!state.leagueStadiums) state.leagueStadiums = {};
     let dirty = false;
@@ -1102,49 +1361,72 @@
         dirty = true;
       }
     }
-    if (dirty) save();
+    if (dirty && !isPublicSite() && opts.persist !== false) save();
+  }
+
+  function adoptPublishedPublicState(publishedMerged) {
+    state = attachRuntimeCompatArrays(stripMatchEraFields(clone(publishedMerged)));
+    state.matches = [];
+    state.playerMatchPositions = [];
+    state.miniStandings = [];
+    state.topScorers = [];
+    ensureLeagueStadiums({ persist: false });
   }
 
   function init(seed) {
     seedSnapshot = buildStateFromSeed(seed);
-    const saved = loadFromStorage();
+    // Public pages wait for data.json so leftover admin localStorage cannot win first paint.
+    const saved = isPublicSite() ? null : loadFromStorage();
     state = pickState(seedSnapshot, saved, { preferLocal: !isPublicSite() });
-    ensureLeagueStadiums();
+    ensureLeagueStadiums({ persist: false });
     return state;
   }
 
   async function bootstrapSeed(seed, arrays, options = {}) {
     const builtIn = buildStateFromSeed(seed);
     seedSnapshot = clone(builtIn);
-    const saved = loadFromStorage();
-    const pickOpts = { preferLocal: !isPublicSite() };
+    const publicSite = isPublicSite();
+    const saved = publicSite ? null : await loadSavedState();
+    const pickOpts = { preferLocal: !publicSite };
     state = pickState(seedSnapshot, saved, pickOpts);
     if (arrays) hydrateInPlace(arrays);
-    ensureLeagueStadiums();
-
-    if (global.FCFirebase?.init) {
-      await global.FCFirebase.init().catch((err) => {
-        console.warn("Firebase init skipped:", err?.message || err);
-      });
-    }
+    ensureLeagueStadiums({ persist: false });
 
     const published = await fetchPublishedData();
     if (published) {
       seedSnapshot = mergeState(builtIn, published);
-      state = pickState(seedSnapshot, loadFromStorage(), pickOpts);
-      if (options.preferPublishedCatalog !== false && isPublicSite()) {
-        applyPublishedCatalog(seedSnapshot);
+      if (publicSite) {
+        // Always show the published catalog. Local admin copies must not hide a newer data.json.
+        adoptPublishedPublicState(seedSnapshot);
+      } else {
+        const savedNow = await loadSavedState();
+        if (!savedNow) {
+          state = pickState(seedSnapshot, null, pickOpts);
+          ensureLeagueStadiums({ persist: false });
+          save();
+          await flushPersist();
+        } else {
+          state = pickState(seedSnapshot, savedNow, pickOpts);
+        }
+        if (options.preferPublishedCatalog !== false && isPublicSite()) {
+          applyPublishedCatalog(seedSnapshot);
+        }
+        ensureLeagueStadiums({ persist: Boolean(savedNow) });
       }
       if (arrays) hydrateInPlace(arrays);
-      ensureLeagueStadiums();
       global.document?.dispatchEvent(new CustomEvent("fc-data-updated"));
-    } else if (isPublicSite()) {
+    } else if (publicSite) {
+      const fallback = loadFromStorage();
+      if (fallback) {
+        state = pickState(seedSnapshot, fallback, { preferLocal: true });
+        if (arrays) hydrateInPlace(arrays);
+      }
       global.document?.dispatchEvent(new CustomEvent("fc-data-missing"));
       console.warn(
         "Squad Central: data.json was not loaded. MSL squads, logos, and fixtures need a local server (not file://).",
       );
     }
-    ensureLeagueStadiums();
+    ensureLeagueStadiums({ persist: !publicSite && Boolean(await loadSavedState()) });
     return state;
   }
 
@@ -1152,9 +1434,9 @@
     if (!state) return;
     if (arrays.teams) replaceArray(arrays.teams, state.teams);
     if (arrays.players) replaceArray(arrays.players, state.players);
-    if (arrays.matches) replaceArray(arrays.matches, state.matches);
-    if (arrays.miniStandings) replaceArray(arrays.miniStandings, state.miniStandings);
-    if (arrays.topScorers) replaceArray(arrays.topScorers, state.topScorers);
+    if (arrays.matches) replaceArray(arrays.matches, state.matches ?? []);
+    if (arrays.miniStandings) replaceArray(arrays.miniStandings, state.miniStandings ?? []);
+    if (arrays.topScorers) replaceArray(arrays.topScorers, state.topScorers ?? []);
     if (arrays.transfers) replaceArray(arrays.transfers, state.transfers);
   }
 
@@ -1235,7 +1517,6 @@
     const localPlayersSource = saved?.players?.length ? saved.players : state.players;
     const localTeamsById = new Map(localTeamsSource.map((t) => [t.id, t]));
     const localPlayersById = new Map(localPlayersSource.map((p) => [p.id, p]));
-    const localMatchesById = new Map(state.matches.map((m) => [m.id, m]));
     const pubRev = published.dataRevision ?? 0;
     const savedRev = state.dataRevision ?? 0;
 
@@ -1244,11 +1525,9 @@
     const delLeagues = new Set(del.leagues);
     const delTeams = new Set(del.teams);
     const delPlayers = new Set(del.players);
-    const delMatches = new Set(del.matches);
     state.deleted = del;
     const teamDeleted = (t) => delTeams.has(t.id) || delLeagues.has(t.leagueId);
     const playerDeleted = (p) => delPlayers.has(p.id) || delTeams.has(p.teamId);
-    const matchDeleted = (m) => delMatches.has(m.id) || delLeagues.has(m.leagueId);
 
     state.leagues = clone(published.leagues ?? state.leagues).filter((l) => !delLeagues.has(l.id));
     state.heroLeagueTabs = clone(published.heroLeagueTabs ?? state.heroLeagueTabs).filter((id) => !delLeagues.has(id));
@@ -1273,29 +1552,22 @@
       if (!mergedPlayerIds.has(lp.id) && !playerDeleted(lp)) state.players.push(clone(lp));
     }
 
-    const publishedMatches = (published.matches ?? []).filter((pm) => !matchDeleted(pm));
-    state.matches = publishedMatches.map((pm) => mergeFixtureDetails(pm, localMatchesById.get(pm.id)));
-    const mergedIds = new Set(state.matches.map((m) => m.id));
-    for (const lm of localMatchesById.values()) {
-      if (!mergedIds.has(lm.id) && !matchDeleted(lm)) state.matches.push(clone(lm));
-    }
+    // SquadCentral 2.0: match-era collections stay empty at runtime and are never persisted.
+    attachRuntimeCompatArrays(state);
+    state.matches = [];
+    state.playerMatchPositions = [];
+    state.miniStandings = [];
+    state.topScorers = [];
 
     if (savedRev > pubRev) {
-      state.miniStandings = clone(state.miniStandings);
-      state.topScorers = clone(state.topScorers);
       state.transfers = clone(state.transfers);
-      // Local leagueMeta wins — otherwise published matchweek (e.g. 38) overwrites admin selection.
-      state.leagueMeta = { ...defaultLeagueMeta(), ...(published.leagueMeta ?? {}), ...state.leagueMeta };
+      state.leagueMeta = slimLeagueMeta({ ...(published.leagueMeta ?? {}), ...state.leagueMeta });
     } else {
       const keepLeague = (x) => !delLeagues.has(x.leagueId);
-      state.miniStandings = clone(published.miniStandings ?? state.miniStandings).filter(keepLeague);
-      state.topScorers = clone(published.topScorers ?? state.topScorers).filter(keepLeague);
       state.transfers = clone(published.transfers ?? state.transfers).filter(keepLeague);
-      state.leagueMeta = { ...defaultLeagueMeta(), ...(published.leagueMeta ?? state.leagueMeta) };
+      state.leagueMeta = slimLeagueMeta(published.leagueMeta ?? state.leagueMeta);
       if (published.dataRevision != null) state.dataRevision = published.dataRevision;
     }
-    const localPositions = saved?.playerMatchPositions ?? state.playerMatchPositions ?? [];
-    state.playerMatchPositions = mergePlayerMatchPositions(published.playerMatchPositions, localPositions);
     ensureLeagueStadiums();
     save();
   }
@@ -1309,13 +1581,27 @@
     return `${String(playerId)}__${String(matchId)}`;
   }
 
+  /** Auto-tier sources (lose to manual). "fetched" = independent Sofascore position extract. */
+  function isAutoPositionSource(source) {
+    const s = String(source || "");
+    return s === "lineup" || s === "fetched";
+  }
+
   function positionRecordSource(row) {
-    return row?.source === "lineup" ? "lineup" : "manual";
+    return isAutoPositionSource(row?.source) ? "lineup" : "manual";
+  }
+
+  function normalizePositionSource(source) {
+    const s = String(source || "").trim();
+    if (s === "lineup") return "lineup";
+    if (s === "fetched") return "fetched";
+    return "manual";
   }
 
   /**
-   * Manual rows always beat lineup rows. Manual can replace lineup.
-   * Lineup can replace lineup (prefer incoming when timestamps allow).
+   * Manual rows always beat lineup/fetched rows. Manual can replace auto.
+   * Auto can replace auto (prefer incoming when timestamps allow).
+   * Fetched records must not be treated as owner-manual.
    */
   function pickMergedPositionRecord(prev, incoming) {
     if (!incoming) return prev || null;
@@ -1362,7 +1648,7 @@
       position,
       status,
       notes: String(rec.notes ?? "").trim(),
-      source: rec.source === "lineup" ? "lineup" : "manual",
+      source: normalizePositionSource(rec.source),
       updatedAt: rec.updatedAt || new Date().toISOString(),
     };
   }
@@ -1384,6 +1670,7 @@
       written += 1;
     }
     if (written) {
+      invalidatePlayerMatchPositionIndex();
       touchRevision();
       save();
     }
@@ -1405,6 +1692,7 @@
     const removed = before.length - next.length;
     if (removed) {
       state.playerMatchPositions = next;
+      invalidatePlayerMatchPositionIndex();
       touchRevision();
       save();
     }
@@ -1418,6 +1706,7 @@
       (row) => row.id !== id && !(row.playerId === playerId && row.matchId === matchId),
     );
     if (state.playerMatchPositions.length !== before) {
+      invalidatePlayerMatchPositionIndex();
       touchRevision();
       save();
     }
@@ -1436,7 +1725,7 @@
 
   /**
    * Drop auto lineup seeds when the fixture/side no longer has a named XI.
-   * Manual / unknown / DNP rows are kept. Optional empty lineup → 0 recorded.
+   * Manual / fetched / unknown / DNP rows are kept (only source===lineup removed).
    */
   function clearLineupSeededPositionsForMatch(matchId, { teamId = "" } = {}) {
     if (!matchId) return 0;
@@ -1450,25 +1739,57 @@
     const removed = before.length - next.length;
     if (removed) {
       state.playerMatchPositions = next;
+      invalidatePlayerMatchPositionIndex();
       touchRevision();
       save();
     }
     return removed;
   }
 
-  /** Remove lineup-sourced rows for matches/sides with no named XI (manual rows kept). */
+  /**
+   * After an eligible confirmed XI save: keep lineup seeds only for players still in the named slots.
+   * Manual rows are never removed. Scope = matchId + optional teamId.
+   */
+  function pruneLineupSeededPositionsForMatchSide(matchId, teamId, keepPlayerIds) {
+    if (!matchId) return 0;
+    const keep = keepPlayerIds instanceof Set ? keepPlayerIds : new Set(keepPlayerIds || []);
+    const clubId = String(teamId ?? "").trim();
+    const before = ensurePlayerMatchPositions();
+    const next = before.filter((row) => {
+      if (row.matchId !== matchId) return true;
+      if (row.source !== "lineup") return true;
+      if (clubId && row.teamId !== clubId) return true;
+      return keep.has(row.playerId);
+    });
+    const removed = before.length - next.length;
+    if (removed) {
+      state.playerMatchPositions = next;
+      invalidatePlayerMatchPositionIndex();
+      touchRevision();
+      save();
+    }
+    return removed;
+  }
+
+  /**
+   * Remove lineup-sourced rows for matches/sides with no named XI.
+   * Manual and independently fetched (source=fetched) rows are kept.
+   * Rows whose matchId is absent are kept (historical seeds; read-path gates stats).
+   */
   function clearOrphanLineupMatchPositions() {
     const list = ensurePlayerMatchPositions();
     const matchById = new Map((state.matches ?? []).map((m) => [m.id, m]));
     const next = list.filter((row) => {
       if (row.source !== "lineup") return true;
       const match = matchById.get(row.matchId);
-      if (!match) return false;
+      // Missing fixture ≠ wipe: Admin boot previously deleted 168 EPL MW3 lineup seeds this way.
+      if (!match) return true;
       return matchSideHasNamedLineup(match, row.teamId);
     });
     const removed = list.length - next.length;
     if (removed) {
       state.playerMatchPositions = next;
+      invalidatePlayerMatchPositionIndex();
       touchRevision();
       save();
     }
@@ -1510,6 +1831,7 @@
     const existing = new Set(list.map((row) => row.id || playerMatchPositionId(row.playerId, row.matchId)));
     const added = [];
     for (const match of state.matches ?? []) {
+      if (!isFixtureEligibleForLineupAppearances(match)) continue;
       const sides = [
         [match.homeTeamId, match.lineups?.home],
         [match.awayTeamId, match.lineups?.away],
@@ -1560,7 +1882,7 @@
   }
 
   function getLeagueMeta(leagueId) {
-    return state?.leagueMeta?.[leagueId] ?? { matchweek: 36, dateRange: "—" };
+    return state?.leagueMeta?.[leagueId] ?? { nationalDutyFrom: "", nationalDutyUntil: "" };
   }
 
   function setLeagueMeta(leagueId, patch) {
@@ -1758,11 +2080,22 @@
 
   function upsertTeam(team) {
     const i = state.teams.findIndex((t) => t.id === team.id);
+    const prev = i >= 0 ? clone(state.teams[i]) : null;
     if (i >= 0) state.teams[i] = { ...state.teams[i], ...team };
     else state.teams.push(team);
     untombstone("teams", team.id);
     touchRevision();
-    save();
+    const result = save();
+    if (result && result.ok === false) {
+      if (prev && i >= 0) state.teams[i] = prev;
+      else if (i < 0) {
+        const ni = state.teams.findIndex((t) => t.id === team.id);
+        if (ni >= 0) state.teams.splice(ni, 1);
+      }
+      touchRevision();
+      return result;
+    }
+    return result || { ok: true };
   }
 
   function removeTeam(teamId) {
@@ -1807,7 +2140,7 @@
   }
 
   function upsertPlayer(player) {
-    const normalized = normalizePlayerCaptainFields(player);
+    const normalized = applyPlayerPositionCounts(normalizePlayerCaptainFields(player));
     const i = state.players.findIndex((p) => p.id === normalized.id);
     if (i >= 0) {
       const merged = { ...state.players[i], ...normalized };
@@ -1826,9 +2159,14 @@
         if (Number.isFinite(n) && n > 0) merged.number = Math.trunc(n);
         else delete merged.number;
       }
+      if (Object.prototype.hasOwnProperty.call(player, "positionCounts")) {
+        const counts = normalizePositionCounts(player.positionCounts);
+        if (Object.keys(counts).length) merged.positionCounts = counts;
+        else delete merged.positionCounts;
+      }
       if (merged.captain) clearOtherCaptains(merged.teamId, merged.id);
       else if (merged.captain === false) delete merged.captain;
-      state.players[i] = merged;
+      state.players[i] = applyPlayerPositionCounts(merged);
     } else {
       const next = { ...normalized };
       if (!next.instagram) delete next.instagram;
@@ -1839,7 +2177,7 @@
       if (!Number.isFinite(n) || n <= 0) delete next.number;
       else next.number = Math.trunc(n);
       if (next.captain) clearOtherCaptains(next.teamId, next.id);
-      state.players.push(next);
+      state.players.push(applyPlayerPositionCounts(next));
     }
     untombstone("players", player.id);
     touchRevision();
@@ -2451,9 +2789,44 @@
 
     const destTeam = state.teams.find((t) => t.id === destTeamId);
     if (!destTeam) return { ok: false, error: "Destination team not found." };
+    const fromTeam = state.teams.find((t) => t.id === fromTeamId);
 
     const positionRecordsKept = countPlayerMatchPositionsFor(id);
-    stripPlayerFromAllSquadDepth(id);
+    const depthChartsTouched = stripPlayerFromAllSquadDepth(id);
+
+    // Snapshot for save-failure rollback (player + club-scoped national duty only).
+    const prevPlayer = { ...player };
+    const prevFromDuty = Array.isArray(fromTeam?.nationalDuty) ? clone(fromTeam.nationalDuty) : fromTeam?.nationalDuty;
+    const prevToDuty = Array.isArray(destTeam?.nationalDuty) ? clone(destTeam.nationalDuty) : destTeam?.nationalDuty;
+
+    // Club-scoped ND: move duty entry with the player so they stay on duty under the new club.
+    // Transfer does NOT mean return from international duty.
+    let nationalDutyMigrated = false;
+    let nationalDutyEntry = null;
+    if (fromTeam && typeof global.NationalDuty?.migrateDutyOnClubTransfer === "function") {
+      const mig = global.NationalDuty.migrateDutyOnClubTransfer(
+        fromTeam.nationalDuty,
+        destTeam.nationalDuty,
+        id,
+      );
+      fromTeam.nationalDuty = mig.fromDuty;
+      destTeam.nationalDuty = mig.toDuty;
+      nationalDutyMigrated = Boolean(mig.moved);
+      nationalDutyEntry = mig.entry;
+    } else if (fromTeam && Array.isArray(fromTeam.nationalDuty)) {
+      const fromList = fromTeam.nationalDuty.filter(Boolean);
+      const hitIdx = fromList.findIndex((e) => String(e?.playerId ?? "").trim() === id);
+      if (hitIdx >= 0) {
+        nationalDutyEntry = { ...fromList[hitIdx] };
+        fromTeam.nationalDuty = fromList.filter((_, i) => i !== hitIdx);
+        const toList = Array.isArray(destTeam.nationalDuty) ? [...destTeam.nationalDuty] : [];
+        if (!toList.some((e) => String(e?.playerId ?? "").trim() === id)) {
+          toList.push(nationalDutyEntry);
+        }
+        destTeam.nationalDuty = toList;
+        nationalDutyMigrated = true;
+      }
+    }
 
     const targetMax = state.players
       .filter((p) => p.teamId === destTeamId && p.id !== id)
@@ -2468,7 +2841,18 @@
     state.players[idx] = moved;
     untombstone("players", id);
     touchRevision();
-    save();
+    const saveResult = save();
+    if (saveResult && saveResult.ok === false) {
+      state.players[idx] = prevPlayer;
+      if (fromTeam) fromTeam.nationalDuty = prevFromDuty;
+      if (destTeam) destTeam.nationalDuty = prevToDuty;
+      touchRevision();
+      return {
+        ok: false,
+        error: saveResult.error?.message || saveResult.error || "Could not persist transfer.",
+        rolledBack: true,
+      };
+    }
 
     return {
       ok: true,
@@ -2477,6 +2861,9 @@
       toTeamId: destTeamId,
       previousPlayerId: id,
       positionRecordsKept,
+      depthChartsTouched,
+      nationalDutyMigrated,
+      nationalDutyEntry,
     };
   }
 
@@ -2504,15 +2891,34 @@
     save();
   }
 
-  /** Persist drag order for fixtures (Matchweek cards + public match list). */
+  /** Persist drag order for fixtures (Matchweek cards + public match list). Restores prior order if save fails. */
   function reorderMatches(orderedMatchIds) {
-    if (!orderedMatchIds?.length) return;
+    if (!orderedMatchIds?.length) return { ok: false, error: "empty" };
     const orderMap = new Map(orderedMatchIds.map((id, i) => [id, i]));
+    const previous = [];
     for (const m of state.matches) {
-      if (orderMap.has(m.id)) m.sortOrder = orderMap.get(m.id);
+      if (!orderMap.has(m.id)) continue;
+      previous.push({
+        id: m.id,
+        hadSortOrder: Object.prototype.hasOwnProperty.call(m, "sortOrder"),
+        sortOrder: m.sortOrder,
+      });
+      m.sortOrder = orderMap.get(m.id);
     }
     touchRevision();
-    save();
+    const result = save();
+    if (!result?.ok) {
+      const prevMap = new Map(previous.map((row) => [row.id, row]));
+      for (const m of state.matches) {
+        const prev = prevMap.get(m.id);
+        if (!prev) continue;
+        if (prev.hadSortOrder) m.sortOrder = prev.sortOrder;
+        else delete m.sortOrder;
+      }
+      touchRevision();
+      return result;
+    }
+    return result;
   }
 
   function upsertMatch(match) {
@@ -2521,7 +2927,7 @@
     else state.matches.push(match);
     untombstone("matches", match.id);
     touchRevision();
-    save();
+    return save();
   }
 
   function removeMatch(matchId) {
@@ -2562,6 +2968,7 @@
 
   function setTransfers(leagueId, patch) {
     const block = state.transfers.find((x) => x.leagueId === leagueId);
+    const prev = block ? clone(block) : null;
     if (block) {
       for (const key of TRANSFER_LIST_KEYS) {
         if (patch[key] != null) block[key] = patch[key];
@@ -2570,7 +2977,15 @@
       state.transfers.push(normalizeTransfersBlock({ leagueId, ...patch }));
     }
     touchRevision();
-    save();
+    const result = save();
+    if (result && result.ok === false) {
+      const i = state.transfers.findIndex((x) => x.leagueId === leagueId);
+      if (prev && i >= 0) state.transfers[i] = prev;
+      else if (!prev && i >= 0) state.transfers.splice(i, 1);
+      touchRevision();
+      return result;
+    }
+    return result || { ok: true };
   }
 
   function resetToSeed() {
@@ -2610,6 +3025,65 @@
 
   function logout() {
     sessionStorage.removeItem(AUTH_KEY);
+  }
+
+  function previewLegacyMigration(v2Payload) {
+    const legacy = detectLegacyStorage();
+    const v2Check = v2Payload ? validateImportPayload(v2Payload) : { ok: false, errors: ["No v2 payload"] };
+    const v2Json = v2Payload ? JSON.stringify(serializeV2State(v2Payload)) : "";
+    return {
+      legacy,
+      v2Ok: Boolean(v2Check.ok),
+      v2Errors: v2Check.errors || [],
+      v2Preview: v2Check.preview || null,
+      v2Utf16Estimate: v2Json.length * 2,
+      coexistenceLikely: false,
+      steps: [
+        "Detect fc_data_v1",
+        "Export and validate the latest owner dataset",
+        "Confirm source revision",
+        "Verify external rollback backup",
+        "Validate prepared v2 dataset",
+        "Estimate storage requirements",
+        "Present preview and explicit confirmation",
+        "Remove fc_data_v1 only after owner authorisation and backup verification",
+        "Write and verify fc_data_v2",
+        "Confirm persisted counts and content",
+        "Recover from backup if the new write fails",
+      ],
+    };
+  }
+
+  function applyLegacyMigration(options = {}) {
+    if (!options.confirmed) return { ok: false, error: "confirmation_required" };
+    if (!options.backupVerified) return { ok: false, error: "backup_not_verified" };
+    if (!options.v2Payload) return { ok: false, error: "missing_v2_payload" };
+    const check = validateImportPayload(options.v2Payload);
+    if (!check.ok) return { ok: false, error: check.errors.join(" ") };
+    const previousV2 = localStorage.getItem(STORAGE_KEY);
+    try {
+      if (options.removeLegacyKey) {
+        localStorage.removeItem(LEGACY_STORAGE_KEY);
+      }
+      state = buildStateFromSeed(options.v2Payload);
+      const saved = save();
+      if (!saved.ok) {
+        if (previousV2) localStorage.setItem(STORAGE_KEY, previousV2);
+        return { ok: false, error: saved.error, recovery: "Previous fc_data_v2 restored if it existed. Legacy key was not auto-cleared unless removal already succeeded." };
+      }
+      const verify = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      const countsOk =
+        (verify?.players || []).length === (options.v2Payload.players || []).length &&
+        (verify?.teams || []).length === (options.v2Payload.teams || []).length;
+      if (!countsOk) {
+        if (previousV2) localStorage.setItem(STORAGE_KEY, previousV2);
+        return { ok: false, error: "persisted_count_mismatch" };
+      }
+      return { ok: true, preview: check.preview, legacyRemoved: Boolean(options.removeLegacyKey) };
+    } catch (err) {
+      if (previousV2) localStorage.setItem(STORAGE_KEY, previousV2);
+      return { ok: false, error: String(err?.message || err) };
+    }
   }
 
   global.FCDataStore = {
@@ -2660,7 +3134,9 @@
     removePlayerMatchPosition,
     clearClubPlayerMatchPositions,
     clearLineupSeededPositionsForMatch,
+    pruneLineupSeededPositionsForMatchSide,
     clearOrphanLineupMatchPositions,
+    isFixtureEligibleForLineupAppearances,
     seedPlayerMatchPositionsFromLineups,
     mergePlayerMatchPositions,
     clearAllMatchLineups,
@@ -2677,6 +3153,8 @@
     validateImportPayload,
     importJson,
     save,
+    flushPersist,
+    loadSavedState,
     getLastSaveError,
     estimateSerializedStateBytes,
     getStorageSafetyStatus,
@@ -2696,6 +3174,14 @@
     getPlayerMatchPositionsForMatch,
     buildIndexedPositionCountsForPlayer,
     STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    SCHEMA_VERSION,
+    detectLegacyStorage,
+    isLegacyV1Payload,
+    serializeV2State,
+    normalizePositionCounts,
+    previewLegacyMigration,
+    applyLegacyMigration,
     STORAGE_WARN_BYTES,
     STORAGE_HIGH_BYTES,
     getPin,

@@ -1107,7 +1107,8 @@
 }
 
 /* Spotlight cards — peek ~18% of next card, mandatory snap */
-.home-spotlight__track .match-card {
+.home-spotlight__track .match-card,
+.home-spotlight__track .home-spotlight__card {
   flex: 0 0 calc(82% - 4px);
   width: calc(82% - 4px);
   min-width: calc(82% - 4px);
@@ -1118,20 +1119,78 @@
   scroll-snap-stop: always;
   box-sizing: border-box;
   overflow: hidden;
+  border-radius: var(--radius-md);
+  border: 0.5px solid var(--border-default);
   background:
     linear-gradient(180deg, rgba(11, 17, 32, 0.92) 0%, rgba(17, 28, 46, 0.88) 100%);
   transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
 }
 
+.home-spotlight__track .home-spotlight__card {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  min-height: 118px;
+}
+
+.home-spotlight__track .home-spotlight__card strong {
+  display: block;
+  margin: 0 0 6px;
+  font-size: 0.95rem;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.home-spotlight__meta {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.home-spotlight__track .home-spotlight__card .muted {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.home-spotlight__card--skeleton {
+  pointer-events: none;
+}
+
+.home-spotlight__card--skeleton .home-spotlight__skel {
+  display: block;
+  height: 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-muted) 22%, transparent);
+}
+
+.home-spotlight__card--skeleton .home-spotlight__skel--lg {
+  height: 14px;
+  width: 72%;
+  margin: 8px 0;
+}
+
+.home-spotlight__card--skeleton .home-spotlight__skel--md {
+  width: 88%;
+}
+
 @media (min-width: 520px) {
-  .home-spotlight__track .match-card {
+  .home-spotlight__track .match-card,
+  .home-spotlight__track .home-spotlight__card {
     flex-basis: 240px;
     width: 240px;
     min-width: 240px;
   }
 }
 
-.home-spotlight__track .match-card:hover {
+.home-spotlight__track .match-card:hover,
+.home-spotlight__track .home-spotlight__card:hover {
   transform: translateY(-3px);
   box-shadow: 0 14px 28px rgba(0, 0, 0, 0.28);
 }
@@ -2556,21 +2615,41 @@ html.home-enter-init .home-enter.is-entered {
   overflow: visible;
   padding-bottom: 0;
   scroll-snap-type: none;
+  min-height: 1400px;
+}
+#homeStadiumShell {
+  min-height: 640px;
+}
+.home-hero__strip {
+  min-height: 204px;
+}
+@media (min-width: 376px) {
+  .home-hero__strip {
+    min-height: 196px;
+  }
+}
+@media (min-width: 520px) {
+  .home-hero__strip {
+    min-height: 188px;
+  }
 }
 @media (min-width: 768px) {
   .home-clubstrip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--sp-3);
+    min-height: 1008px;
   }
 }
 @media (min-width: 1024px) {
   .home-clubstrip {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+    min-height: 720px;
   }
 }
 @media (min-width: 1280px) {
   .home-clubstrip {
     grid-template-columns: repeat(5, minmax(0, 1fr));
+    min-height: 576px;
   }
 }
 

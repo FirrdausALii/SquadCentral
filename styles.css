@@ -1992,6 +1992,7 @@ html.reveal-init .reveal.is-visible {
   text-transform: uppercase;
   color: var(--text-faint);
 }
+.squad-profile-pos-counts,
 .squad-profile-pos-trail {
   display: flex;
   flex-direction: column;
@@ -2179,7 +2180,8 @@ html.reveal-init .reveal.is-visible {
   font-weight: 650;
   font-size: 11px;
 }
-.squad-profile-stats--pos {
+.squad-profile-stats--pos,
+.squad-profile-stats--counts {
   grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
 }
 .squad-profile-pos-chip .squad-profile-stat-chip__val {
@@ -2490,6 +2492,7 @@ body.fc-modal-open {
 .fc-goal-club { color: var(--text-faint); font-size: 11px; text-align: right; }
 
 .lineups-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+.lineups-grid.lineups-grid--single { grid-template-columns: 1fr; max-width: 420px; }
 .lineup-side {
   border-radius: var(--radius-lg);
   border: 0.5px solid var(--border-default);

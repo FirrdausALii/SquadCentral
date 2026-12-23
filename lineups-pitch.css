@@ -89,6 +89,21 @@
   gap: var(--sp-5);
 }
 
+.lineups-grid.lineups-grid--single,
+.pitch-grid.pitch-grid--single,
+.lineups-wrapper.pitch-grid--single {
+  grid-template-columns: 1fr;
+  max-width: 520px;
+  margin-inline: auto;
+}
+
+.lineup-partial-note,
+.lineup-disclaimer {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .lineup-block,
 .pitch-side {
   display: flex;

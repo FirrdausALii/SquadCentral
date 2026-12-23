@@ -4,27 +4,42 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 
 const TABS = [
-  { id: "overview", label: "Overview" },
+  { id: "overview", label: "Dashboard" },
   { id: "leagues", label: "Leagues" },
   { id: "stadiums", label: "Stadiums" },
-  { id: "league", label: "Matchweek" },
-  { id: "matchlog", label: "Match log" },
   { id: "teams", label: "Teams" },
   { id: "squaddepth", label: "Squad depth" },
   { id: "nationalduty", label: "National duty" },
   { id: "players", label: "Players" },
-  { id: "matches", label: "Matches" },
-  { id: "standings", label: "Standings" },
-  { id: "scorers", label: "Top scorers" },
   { id: "transfers", label: "Transfers" },
-  { id: "historyaudit", label: "Data audit" },
   { id: "settings", label: "Settings" },
 ];
+const V2_REMOVED_TABS = new Set(["league", "matchlog", "matches", "standings", "scorers", "historyaudit"]);
+
+function sanitizeV2Tab(tab) {
+  if (!tab || V2_REMOVED_TABS.has(tab) || !TABS.some((t) => t.id === tab)) return "overview";
+  return tab;
+}
 
 let activeTab = "overview";
 let leagueFilter = "epl";
 let matchLogTeamFilter = "";
 let matchLogWeek = 0;
+/** Match log participation filters (client-side only). */
+let matchLogSearch = "";
+let matchLogPosFilter = "all";
+let matchLogPartFilter = "all";
+let matchLogDirty = false;
+/** Transfers listing filters (client-side). */
+let transferListSearch = "";
+let transferCategoryView = "all";
+/** National duty listing filters (client-side). */
+let nationalDutySearch = "";
+let nationalDutyCountryFilter = "";
+let nationalDutyDirty = false;
+/** Prevents double-submit of linked roster transfers. */
+let transferApplyBusy = false;
+let transferListSaveBusy = false;
 let leagueEditId = "";
 let leagueDeleteId = "";
 let leagueFormDirty = false;
@@ -41,6 +56,14 @@ let playersViewMode = "overview";
 let playersPosFilter = "all";
 /** Phase 9B: show only players missing Instagram (and not marked none). */
 let playersIgGapOnly = false;
+/** Bulk position-count entry workspace (squad view only; not persisted as lineups). */
+let bulkPosEntryOpen = false;
+let bulkPosEntryTeamId = "";
+let bulkPosEntryFormation = "4-3-3";
+let bulkPosEntrySlots = [];
+let bulkPosEntrySelected = 0;
+let bulkPosEntrySaveBusy = false;
+let bulkPosEntryUndo = null;
 /** Phase 9B Overview club filter (empty = all clubs in league). */
 let playersOverviewClubFilter = "";
 /** @type {{ tmPlayers: object[], diff: object, clubId: number, ignoredAdd?: Set<string>, ignoredRemove?: Set<string>, ignoredUpdate?: Set<string> } | null} */
@@ -160,10 +183,31 @@ let mwReviewQueue = [];
 let mwReviewQueueId = "";
 /** Last hybrid Fetch gameweek status line. */
 let mwGameweekFetchStatus = null;
+/** Last Verify Matchweek summary (read-only until owner applies). */
+let mwVerifyResult = null;
+/** Issue filter for verification list. */
+let mwVerifyFilter = "all";
+/** Prevents overlapping Matchweek import / catch-up requests. */
+let mwImportBusy = false;
+/** Import workspace <details> open state (session). */
+let mwImportWorkspaceOpen = true;
+/** Instrumentation: Matchweek full vs partial DOM updates (Phase 2). */
+const mwRenderMetrics = { fullPanel: 0, partial: 0, lastPartialParts: [] };
 /** Workspace editor: expanded match id + unsaved drafts by match id. */
 let mwWorkspaceExpandedId = "";
 /** @type {Record<string, object>} */
 let mwWorkspaceDrafts = {};
+/** Recent goal player names for the open fixture editor (session). */
+let mwGoalRecentPlayers = [];
+/** Review queue focus filter: all | attention | unchanged */
+let mwReviewQueueFilter = "all";
+/** Catch-up dry-run preview (local-only; no writes). */
+let mwCatchUpDryRun = null;
+/** In-memory TM matchday compare cache (success only). */
+const mwTmCompareCache = new Map();
+/** Roster search cache by teamId → { stamp, players } */
+const mwRosterSearchCache = new Map();
+let mwCatchUpCancelRequested = false;
 
 const FORMATION_PRESETS = [
   "4-3-3",
@@ -512,10 +556,10 @@ function mwLineupPagerHtml(page, pages) {
 function entryReviewFilterHtml() {
   const opts = [
     ["all", "All"],
-    ["open", "Open"],
+    ["open", "Not verified"],
     ["done", "Verified"],
   ];
-  return `<div class="fv-filter mw-entry-filter" role="group" aria-label="Filter fixtures by entry status">
+  return `<div class="fv-filter mw-entry-filter" role="group" aria-label="Filter fixtures by manual verification" title="Verified is a manual checkbox — not match status or Data ready %">
       ${opts
         .map(
           ([id, label]) =>
@@ -1303,6 +1347,83 @@ function adminTeamCrestHtml(team) {
   return `<span class="players-team-crest players-team-crest--fallback" aria-hidden="true">${esc(initials)}</span>`;
 }
 
+/** Played + position appearances by playerId (one pass; deduped by match). */
+function playedAppsCountByPlayerId(records = playerPositionRecords()) {
+  const map = new Map();
+  const seen = new Map();
+  for (const row of records || []) {
+    if (String(row?.status ?? "").toLowerCase() !== "played") continue;
+    if (!String(row?.position ?? "").trim()) continue;
+    const pid = String(row.playerId ?? "").trim();
+    const mid = String(row.matchId ?? "").trim();
+    if (!pid || !mid) continue;
+    let set = seen.get(pid);
+    if (!set) {
+      set = new Set();
+      seen.set(pid, set);
+    }
+    if (set.has(mid)) continue;
+    set.add(mid);
+    map.set(pid, (map.get(pid) || 0) + 1);
+  }
+  return map;
+}
+
+/** Named starting-XI slots by playerId (match lineups). */
+function lineupStartCountByPlayerId(leagueId = leagueFilter) {
+  const map = new Map();
+  for (const m of state().matches ?? []) {
+    if (leagueId && m.leagueId && m.leagueId !== leagueId) continue;
+    for (const [teamId, slots] of [
+      [m.homeTeamId, m.lineups?.home],
+      [m.awayTeamId, m.lineups?.away],
+    ]) {
+      if (!teamId || !Array.isArray(slots)) continue;
+      const seen = new Set();
+      for (const slot of slots) {
+        if (!String(slot?.name ?? "").trim()) continue;
+        const hit = findRosterPlayerForLineupSlot(teamId, slot);
+        if (!hit?.id || seen.has(hit.id)) continue;
+        seen.add(hit.id);
+        map.set(hit.id, (map.get(hit.id) || 0) + 1);
+      }
+    }
+  }
+  return map;
+}
+
+function playerLineupInvolveCount(playerId, { appsMap, lineupMap } = {}) {
+  const apps = appsMap?.get(playerId) || 0;
+  const xi = lineupMap?.get(playerId) || 0;
+  return Math.max(apps, xi);
+}
+
+function adminPlayerFlagHtml(p) {
+  const nat = String(p?.nationality ?? "").trim();
+  const imgUrl =
+    nat && typeof NationalityFlags !== "undefined" ? NationalityFlags.getFlagImageUrl(nat) : "";
+  if (imgUrl) {
+    return `<img class="player-roster-flag player-roster-flag-img" src="${esc(imgUrl)}" width="20" height="15" alt="" loading="lazy" decoding="async" title="${esc(nat)}" onerror="this.onerror=null;this.replaceWith(Object.assign(document.createElement('span'),{className:'player-roster-flag player-roster-flag--empty',ariaHidden:'true',title:this.title||''}))" />`;
+  }
+  return `<span class="player-roster-flag player-roster-flag--empty" aria-hidden="true" title="${esc(nat || "Unknown nationality")}"></span>`;
+}
+
+function editPlayerHeaderNationality(player) {
+  const editId = $("#playerEditId")?.value || "";
+  const formNat = $("#playerNat");
+  if (player?.id && editId === player.id && formNat) {
+    return String(formNat.value ?? "").trim();
+  }
+  return String(player?.nationality ?? "").trim();
+}
+
+function refreshEditPlayerProfileSummary() {
+  const editId = $("#playerEditId")?.value || "";
+  if (!editId) return;
+  const player = state().players.find((p) => p.id === editId);
+  if (player) renderPlayerProfileSummary(player);
+}
+
 function playerRosterCardHtml(p, isWorldCup, opts = {}) {
   const overview = opts.mode === "overview";
   const team = opts.team || state().teams.find((t) => t.id === p.teamId);
@@ -1328,6 +1449,14 @@ function playerRosterCardHtml(p, isWorldCup, opts = {}) {
     p.nationality
       ? `<span class="player-roster-nat" title="Nationality">${esc(p.nationality)}</span>`
       : "";
+  const posTally =
+    typeof SquadDepth?.formatCountsSummary === "function"
+      ? SquadDepth.formatCountsSummary(
+          typeof SquadDepth.normalizePositionCounts === "function"
+            ? SquadDepth.normalizePositionCounts(p.positionCounts)
+            : p.positionCounts || {},
+        )
+      : "";
   const metaParts = [
     overview && clubName ? clubMeta : "",
     `<span class="player-roster-pos player-roster-pos--${esc(posKey.toLowerCase() || "na")}">${esc(p.pos || "—")}</span>`,
@@ -1337,11 +1466,14 @@ function playerRosterCardHtml(p, isWorldCup, opts = {}) {
       ? `<span class="player-roster-pitch-label" title="Short name shown on pitch lineups">Pitch: ${esc(p.displayLastName)}</span>`
       : "",
     !overview ? clubMeta : "",
+    posTally
+      ? `<span class="player-roster-apps" title="Manual position counts">${esc(posTally)}</span>`
+      : "",
   ].filter(Boolean);
   const capBadge = rosterPlayerIsCaptain(p)
     ? `<span class="player-roster-cap" title="Club captain">C</span>`
     : "";
-  const flag = p.flag ? `<span class="player-roster-flag" aria-hidden="true">${esc(p.flag)}</span>` : "";
+  const flag = adminPlayerFlagHtml(p);
   const igGap = typeof playerHasInstagramLink === "function" ? !playerHasInstagramLink(p) && !p.instagramNone : !String(p.instagram ?? "").trim() && !p.instagramNone;
   const searchHay =
     overview && clubName
@@ -1353,7 +1485,7 @@ function playerRosterCardHtml(p, isWorldCup, opts = {}) {
       <svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="3" r="1.6"/><circle cx="10" cy="3" r="1.6"/><circle cx="4" cy="9" r="1.6"/><circle cx="10" cy="9" r="1.6"/><circle cx="4" cy="15" r="1.6"/><circle cx="10" cy="15" r="1.6"/></svg>
     </span>`;
   const actions = overview
-    ? `<div class="admin-row-actions player-roster-actions">
+    ? `<div class="admin-row-actions player-roster-actions player-roster-actions--overview">
         <button type="button" class="mw-btn-ghost players-row-btn" data-edit-player="${esc(p.id)}">Edit</button>
         <button type="button" class="mw-btn-ghost players-row-btn" data-open-player-squad="${esc(p.teamId)}" data-focus-player="${esc(p.id)}" title="Open this club’s squad">Open squad</button>
       </div>`
@@ -1403,13 +1535,17 @@ function renderNav() {
       if (next === activeTab) return;
       if (!confirmLeaveLeagueForm()) return;
       if (!confirmLeaveMatchPosWorkspace()) return;
+      if (!confirmLeaveMatchLog()) return;
+      if (!confirmLeaveNationalDuty()) return;
       if (activeTab === "leagues") leagueFormDirty = false;
+      if (activeTab === "matchlog") matchLogDirty = false;
+      if (activeTab === "nationalduty") nationalDutyDirty = false;
       if (matchPosWorkspaceDirty()) {
         playerMatchPosDirty = false;
         clubMatchPosDirty = false;
       }
       if (next !== "players" && next !== "league") clearPhase9dContext();
-      activeTab = next;
+      activeTab = sanitizeV2Tab(next);
       renderNav();
       renderPanel();
     });
@@ -1612,7 +1748,7 @@ function overviewTmHealthHtml() {
           <button type="button" class="mw-btn-ghost" data-overview-tab="teams">Open Teams</button>
           <button type="button" class="mw-btn-ghost" data-overview-tab="players">Open Players</button>
         </div>`
-          : `<p class="admin-muted mb-0">Fetch tools on Players, Matchweek, Standings, and Stadiums are ready for every club.</p>`
+          : `<p class="admin-muted mb-0">Squad and transfer fetch tools on Players, Teams, and Stadiums are ready for every club.</p>`
       }
     </div>
   </section>`;
@@ -1705,15 +1841,14 @@ function panelOverview() {
         </div>
         <div class="overview-hero__grid">
           <div class="overview-hero__copy">
-            <p class="overview-eyebrow">Matchday control room</p>
+            <p class="overview-eyebrow">Squad and transfer control room</p>
             <h2 class="overview-heading">Overview</h2>
-            <p class="overview-lead">${storageNote} Publish live with <strong>Firebase</strong> or commit <code>data.json</code> to GitHub.</p>
+            <p class="overview-lead">${storageNote} SquadCentral 2.0 stores teams, players, and transfers in <code>fc_data_v2</code>. Export <code>data.json</code> to publish. Firebase publishing is disabled until player sharding exists.</p>
             <nav class="overview-quicknav" aria-label="Jump to admin section">
               <button type="button" class="overview-quicknav__btn" data-overview-tab="teams">Teams</button>
               <button type="button" class="overview-quicknav__btn" data-overview-tab="players">Players</button>
-              <button type="button" class="overview-quicknav__btn" data-overview-tab="matches">Matches</button>
+              <button type="button" class="overview-quicknav__btn" data-overview-tab="squaddepth">Squad depth</button>
               <button type="button" class="overview-quicknav__btn" data-overview-tab="transfers">Transfers</button>
-              <button type="button" class="overview-quicknav__btn" data-overview-tab="historyaudit">Data audit</button>
               <button type="button" class="overview-quicknav__btn" data-overview-tab="settings">Settings</button>
             </nav>
           </div>
@@ -1761,8 +1896,8 @@ function panelOverview() {
             <article class="overview-stat overview-stat--matches h-100">
               <span class="overview-stat-icon overview-stat-icon--matches" aria-hidden="true"></span>
               <div class="overview-stat-body">
-                <span class="overview-stat-num">${s.matches.length}</span>
-                <span class="overview-stat-label">Matches</span>
+                <span class="overview-stat-num">${(s.transfers || []).reduce((n, block) => n + ["in", "out", "promoted", "loanReturn", "loanRecall"].reduce((m, key) => m + ((block[key] || []).length), 0), 0)}</span>
+                <span class="overview-stat-label">Transfers</span>
               </div>
             </article>
           </div>
@@ -1798,7 +1933,7 @@ function panelOverview() {
             </div>
           </div>
           <ol class="overview-steps">
-            <li><span class="overview-step-n">1</span><span>Edit squads, matchweek &amp; transfers in admin tabs</span></li>
+            <li><span class="overview-step-n">1</span><span>Edit squads, depth, duty and transfers in admin tabs</span></li>
             <li><span class="overview-step-n">2</span><span>Download <strong>data.json</strong> below</span></li>
             <li><span class="overview-step-n">3</span><span>Upload or <code>git push</code> to SquadCentral repo</span></li>
             <li><span class="overview-step-n">4</span><span>Wait 2–5 min · test live site in Incognito</span></li>
@@ -1946,11 +2081,11 @@ function panelOverview() {
           <p>Paste exported data below. Validate first — current local data is kept until you confirm Apply. Use a downloaded backup if you might need to revert.</p>
         </div>
         <div class="admin-field">
-          <textarea id="importText" class="overview-import-area" placeholder='{ "version": 1, "teams": […], … }'></textarea>
+          <textarea id="importText" class="overview-import-area" placeholder='{ "version": 2, "teams": […], "players": […], "transfers": […] }'></textarea>
         </div>
         <div id="importPreview" class="overview-import-preview admin-muted">${
           overviewImportPreview
-            ? `Validated · rev ${esc(String(overviewImportPreview.dataRevision))} · players ${overviewImportPreview.players} · matches ${overviewImportPreview.matches} · positions ${overviewImportPreview.playerMatchPositions}`
+            ? `Validated · rev ${esc(String(overviewImportPreview.dataRevision))} · players ${overviewImportPreview.players} · teams ${overviewImportPreview.teams} · transfers ${overviewImportPreview.transferItems ?? overviewImportPreview.transfers}`
             : "Click Validate backup to preview totals before applying."
         }</div>
         <div class="overview-import-actions">
@@ -3789,18 +3924,191 @@ function refreshGoalEventRowPlayers(row) {
   bindPlayerSearchCombos(row);
 }
 
+function creditedSideFromEditorEvent(ev) {
+  const stored = ev?.side === "away" ? "away" : "home";
+  if (!isOwnGoalType(ev?.type)) return stored;
+  return stored === "home" ? "away" : "home";
+}
+
+function countCreditedGoalsFromDomRows(rows) {
+  let home = 0;
+  let away = 0;
+  for (const row of rows) {
+    const scorer = readGoalEventPlayerFromDom(row, "scorer");
+    if (!scorer) continue;
+    const type = readGoalEventTypeFromDom(row);
+    const side = row.querySelector(".ge-side")?.value === "away" ? "away" : "home";
+    const credited = creditedSideFromEditorEvent({ side, type, scorer });
+    if (credited === "away") away += 1;
+    else home += 1;
+  }
+  return { home, away };
+}
+
+function appendGoalEventRow(ev = {}, { focus = true } = {}) {
+  const tbody = $("#goalEventsBody");
+  const homeId = $("#matchHome")?.value;
+  const awayId = $("#matchAway")?.value;
+  if (!tbody || !homeId) {
+    toast("Choose home team first");
+    return null;
+  }
+  const i = tbody.querySelectorAll(".ge-row").length;
+  tbody.insertAdjacentHTML("beforeend", renderGoalEventRowHtml(ev, i, homeId, awayId, null));
+  const row = tbody.querySelector(`.ge-row[data-i="${i}"]`) || tbody.querySelectorAll(".ge-row")[i];
+  bindGoalEventDeletes();
+  bindGoalEventRowHandlers();
+  if (focus && row) {
+    const min = row.querySelector(".ge-min");
+    min?.focus();
+    min?.select?.();
+  }
+  return row;
+}
+
+function prepareMissingGoalRowsFromScore() {
+  const tbody = $("#goalEventsBody");
+  if (!tbody) return;
+  const homeScore = Number($("#matchHomeScore")?.value);
+  const awayScore = Number($("#matchAwayScore")?.value);
+  if (!Number.isFinite(homeScore) || !Number.isFinite(awayScore) || homeScore < 0 || awayScore < 0) {
+    return toast("Enter a valid score first");
+  }
+  const hs = Math.trunc(homeScore);
+  const as = Math.trunc(awayScore);
+  const rows = Array.from(tbody.querySelectorAll(".ge-row"));
+  const credited = countCreditedGoalsFromDomRows(rows);
+  const warnParts = [];
+  if (credited.home > hs) warnParts.push(`Home events ${credited.home} > score ${hs}`);
+  if (credited.away > as) warnParts.push(`Away events ${credited.away} > score ${as}`);
+  if (warnParts.length) {
+    toast(`Warning: ${warnParts.join(" · ")}. Existing events were kept.`);
+  }
+  const needHome = Math.max(0, hs - credited.home);
+  const needAway = Math.max(0, as - credited.away);
+  if (!needHome && !needAway) {
+    return toast(
+      hs + as === 0
+        ? "0–0 — no goal rows needed"
+        : "Goal rows already match the score (or exceed it)",
+    );
+  }
+  let firstNew = null;
+  for (let i = 0; i < needHome; i++) {
+    const row = appendGoalEventRow({ side: "home", minute: "", scorer: "", assist: "" }, { focus: false });
+    if (!firstNew) firstNew = row;
+  }
+  for (let i = 0; i < needAway; i++) {
+    const row = appendGoalEventRow({ side: "away", minute: "", scorer: "", assist: "" }, { focus: false });
+    if (!firstNew) firstNew = row;
+  }
+  firstNew?.querySelector(".ge-min")?.focus();
+  toast(`Prepared ${needHome + needAway} draft goal row${needHome + needAway === 1 ? "" : "s"} — not saved`);
+  updateMwGoalScoreHint();
+}
+
+function updateMwGoalScoreHint() {
+  const el = $("#mwGoalScoreHint");
+  if (!el) return;
+  const hs = Number($("#matchHomeScore")?.value) || 0;
+  const as = Number($("#matchAwayScore")?.value) || 0;
+  const tbody = $("#goalEventsBody");
+  const credited = countCreditedGoalsFromDomRows(Array.from(tbody?.querySelectorAll(".ge-row") || []));
+  const missing = Math.max(0, hs - credited.home) + Math.max(0, as - credited.away);
+  const excess =
+    Math.max(0, credited.home - hs) + Math.max(0, credited.away - as);
+  if (excess) {
+    el.textContent = `Credited events ${credited.home}–${credited.away} exceed score ${hs}–${as}`;
+    el.classList.add("is-warn");
+  } else if (missing) {
+    el.textContent = `Score ${hs}–${as} · credited ${credited.home}–${credited.away} · ${missing} row${missing === 1 ? "" : "s"} missing`;
+    el.classList.remove("is-warn");
+  } else {
+    el.textContent = `Score ${hs}–${as} · credited events match`;
+    el.classList.remove("is-warn");
+  }
+}
+
+function focusNextIncompleteGoalRow() {
+  const rows = Array.from(document.querySelectorAll("#goalEventsBody .ge-row"));
+  for (const row of rows) {
+    if (!readGoalEventPlayerFromDom(row, "scorer")) {
+      row.querySelector(".ge-min")?.focus();
+      row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      return true;
+    }
+  }
+  toast("All goal rows have scorers");
+  return false;
+}
+
+function repeatLastGoalScorer() {
+  const rows = Array.from(document.querySelectorAll("#goalEventsBody .ge-row"));
+  let last = null;
+  for (const row of rows) {
+    const scorer = readGoalEventPlayerFromDom(row, "scorer");
+    if (scorer) last = { row, scorer, side: row.querySelector(".ge-side")?.value === "away" ? "away" : "home" };
+  }
+  if (!last) return toast("No previous scorer to repeat");
+  const empty = rows.find((r) => !readGoalEventPlayerFromDom(r, "scorer"));
+  const target =
+    empty ||
+    appendGoalEventRow({ side: last.side, scorer: last.scorer, assist: "" }, { focus: false });
+  if (!target) return;
+  target.querySelector(".ge-side").value = last.side;
+  refreshGoalEventRowPlayers(target);
+  const mode = target.querySelector(".ge-scorer-mode");
+  if (mode) mode.value = "roster";
+  const rosterEl = target.querySelector(".ge-scorer-roster");
+  const homeId = $("#matchHome")?.value;
+  const awayId = $("#matchAway")?.value;
+  const teamId = last.side === "away" ? awayId : homeId;
+  if (rosterEl) {
+    rosterEl.innerHTML = renderGoalEventPlayerPickHtml("scorer", teamId, last.scorer, goalEventEmptyLabel("scorer"));
+    bindPlayerSearchCombos(rosterEl);
+  }
+  rememberMwGoalRecentPlayer(last.scorer);
+  target.querySelector(".ge-assist-pick")?.closest(".mw-player-combo")?.querySelector(".mw-player-combo__input")?.focus();
+  updateMwGoalScoreHint();
+}
+
+function rememberMwGoalRecentPlayer(name) {
+  const n = String(name ?? "").trim();
+  if (!n) return;
+  mwGoalRecentPlayers = [n, ...mwGoalRecentPlayers.filter((x) => x !== n)].slice(0, 8);
+}
+
 function renderGoalEventsEditor(events, homeTeamId, awayTeamId, lineups) {
   const list = events?.length ? events : [{}];
   const rows = list.map((ev, i) => renderGoalEventRowHtml(ev, i, homeTeamId, awayTeamId, lineups)).join("");
 
   return `
-    <div class="mw-goals-wrap">
+    <div class="mw-goals-wrap" id="mwGoalsWorkspace">
+      <div class="mw-goals-toolbar">
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnPrepareGoalRows" title="Add empty draft rows to match the score (credited sides). Does not save.">Prepare missing goal rows</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnRepeatLastScorer" title="Reuse the last scorer on the next empty row">Same scorer again</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnFocusNextIncompleteGoal" title="Jump to the next goal row without a scorer">Next incomplete</button>
+        <span class="mw-goals-hint admin-muted" id="mwGoalScoreHint"></span>
+      </div>
       <table class="admin-table admin-table-compact mw-goals-table">
         <thead><tr><th>Min</th><th>Side</th><th>Scorer</th><th>Assist</th><th>Type</th><th></th></tr></thead>
         <tbody id="goalEventsBody">${rows}</tbody>
       </table>
+      <div class="mw-goals-actions">
+        <button type="button" class="mw-btn-add-row" id="btnAddGoal">+ Add goal event</button>
+        <details class="mw-goals-help">
+          <summary>Keyboard shortcuts</summary>
+          <ul class="mw-goals-help__list admin-muted">
+            <li><kbd>Alt</kbd>+<kbd>G</kbd> — add goal row</li>
+            <li><kbd>Alt</kbd>+<kbd>P</kbd> — prepare missing rows from score</li>
+            <li><kbd>Alt</kbd>+<kbd>R</kbd> — same scorer again</li>
+            <li><kbd>Alt</kbd>+<kbd>N</kbd> — next incomplete goal row</li>
+            <li>Player search: ↑↓ Enter Escape</li>
+            <li>Tab / Shift+Tab — move between fields</li>
+          </ul>
+        </details>
+      </div>
     </div>
-    <button type="button" class="mw-btn-add-row" id="btnAddGoal">+ Add goal event</button>
   `;
 }
 
@@ -3996,20 +4304,23 @@ function renderLineupRosterPickHtml(side, teamId, lineup) {
     ? roster
         .map((p) => {
           const checked = selectedIds.has(p.id);
-          const label = `${hasJerseyNumber(p.number) ? p.number : "—"} · ${stripCaptainSuffix(p.name)}`;
+          const name = stripCaptainSuffix(p.name);
+          const label = `${hasJerseyNumber(p.number) ? p.number : "—"} · ${name}`;
           const meta = [p.role || p.pos || "", p.nationality || ""].filter(Boolean).join(" · ");
-          return `<label class="mw-roster-pick__row">
+          const search = [name, p.number, p.role, p.pos, p.nationality].filter(Boolean).join(" ").toLowerCase();
+          return `<label class="mw-roster-pick__row" data-roster-search="${esc(search)}">
             <input type="checkbox" data-roster-pick-id="${esc(p.id)}" ${checked ? "checked" : ""} />
             <span class="mw-roster-pick__name">${esc(label)}</span>
             ${meta ? `<span class="mw-roster-pick__meta admin-muted">${esc(meta)}</span>` : ""}
           </label>`;
         })
         .join("")
-    : `<p class="admin-muted mb-0">No roster players for this club yet. Add them in Players, or use manual names below.</p>`;
+    : `<p class="admin-muted mb-0 mw-roster-pick__empty-roster">No roster players for this club yet. Add them in Players, or use manual names below.</p>`;
   const manualRows = manuals
     .map((m, i) => {
       const label = `${hasJerseyNumber(m.number) ? m.number : "—"} · ${m.name}`;
-      return `<label class="mw-roster-pick__row mw-roster-pick__row--manual" data-roster-manual-chip="${i}">
+      const search = [m.name, m.number, "manual"].filter((x) => x !== "" && x != null).join(" ").toLowerCase();
+      return `<label class="mw-roster-pick__row mw-roster-pick__row--manual" data-roster-manual-chip="${i}" data-roster-search="${esc(search)}">
             <input type="checkbox" data-roster-manual-keep checked />
             <span class="mw-roster-pick__name">${esc(label)}</span>
             <span class="mw-roster-pick__meta admin-muted">Manual</span>
@@ -4028,6 +4339,10 @@ function renderLineupRosterPickHtml(side, teamId, lineup) {
           <p class="admin-muted mb-0">Tick up to ${LINEUP_SLOTS} from the full roster, or add a manual name (also tickable). Then <strong>Apply to slots</strong>.</p>
         </div>
         <span class="mw-roster-pick__count" data-roster-pick-count>${selectedCount} / ${LINEUP_SLOTS}</span>
+      </div>
+      <div class="mw-roster-pick__search">
+        <input class="mw-input" type="search" data-roster-pick-search autocomplete="off" spellcheck="false" placeholder="Search name, number, position…" aria-label="Search roster for ${side} XI" />
+        <span class="mw-roster-pick__search-status admin-muted" data-roster-pick-search-status hidden></span>
       </div>
       <div class="mw-roster-pick__list">${rows}</div>
       <div class="mw-roster-pick__manuals" data-roster-manual-list>${manualRows}</div>
@@ -4412,51 +4727,106 @@ function resolveTmMatchIdForEditor() {
   return "";
 }
 
-function findRosterForTmPlayer(teamId, tmPlayer) {
-  const roster = playersForTeam(teamId);
-  const num = Number(tmPlayer?.number);
-  if (Number.isFinite(num) && num > 0) {
-    const byNum = roster.find((p) => Number(p.number) === num);
-    if (byNum) return byNum;
-  }
-  if (typeof TransfermarktSync !== "undefined" && TransfermarktSync.namesLooselyMatch) {
-    const byName = roster.find((p) =>
-      TransfermarktSync.namesLooselyMatch(p.name, tmPlayer?.name, {
-        aNumber: p.number,
-        bNumber: tmPlayer?.number,
-        aNationality: p.nationality,
-        bNationality: tmPlayer?.nationality || "",
-      }),
+/**
+ * Confidence-based roster bind for imported XI / goals.
+ * Shirt number alone is supporting evidence — not proof of identity.
+ * Prefer external/source player id mapping, then normalised name + team context.
+ */
+function findRosterForTmPlayer(teamId, tmPlayer, { historicalPlayers = null } = {}) {
+  const roster = Array.isArray(historicalPlayers) && historicalPlayers.length
+    ? historicalPlayers
+    : playersForTeam(teamId);
+  const srcId = Number(tmPlayer?.playerId || tmPlayer?.sofascorePlayerId || 0);
+  if (srcId > 0) {
+    const byExt = roster.find(
+      (p) =>
+        Number(p.sofascorePlayerId) === srcId ||
+        Number(p.sofaScorePlayerId) === srcId ||
+        Number(p.externalIds?.sofascore) === srcId,
     );
-    if (byName) return byName;
+    if (byExt) return { ...byExt, _matchConfidence: "external-id" };
   }
-  return findRosterPlayerByName(teamId, tmPlayer?.name);
+  const nameHits = [];
+  if (typeof TransfermarktSync !== "undefined" && TransfermarktSync.namesLooselyMatch) {
+    for (const p of roster) {
+      if (
+        TransfermarktSync.namesLooselyMatch(p.name, tmPlayer?.name, {
+          aNumber: p.number,
+          bNumber: tmPlayer?.number,
+          aNationality: p.nationality,
+          bNationality: tmPlayer?.nationality || "",
+        })
+      ) {
+        nameHits.push(p);
+      }
+    }
+  } else {
+    const byName = findRosterPlayerByName(teamId, tmPlayer?.name);
+    if (byName) nameHits.push(byName);
+  }
+  const num = Number(tmPlayer?.number);
+  if (nameHits.length === 1) {
+    const hit = nameHits[0];
+    if (Number.isFinite(num) && num > 0 && Number(hit.number) === num) {
+      return { ...hit, _matchConfidence: "name+number" };
+    }
+    if (Number.isFinite(num) && num > 0 && Number(hit.number) > 0 && Number(hit.number) !== num) {
+      return { ...hit, _matchConfidence: "name-number-conflict", _ambiguous: true };
+    }
+    return { ...hit, _matchConfidence: "name" };
+  }
+  if (nameHits.length > 1) {
+    if (Number.isFinite(num) && num > 0) {
+      const byNum = nameHits.filter((p) => Number(p.number) === num);
+      if (byNum.length === 1) return { ...byNum[0], _matchConfidence: "name+number" };
+    }
+    return { ...nameHits[0], _matchConfidence: "ambiguous-name", _ambiguous: true };
+  }
+  // Do not bind on jersey alone — leave unresolved for review.
+  return null;
 }
 
 function mapTmSideToLineupSlots(tmSide, teamId) {
   const players = tmSide?.players ?? [];
   if (!players.length) return [];
-  const formation = tmSide?.formation || "4-2-3-1";
+  const formation = String(tmSide?.formation || "").trim();
+  const placementConfidence = tmSide?.placementConfidence || "unresolved-role-fallback";
+  // Do not silently substitute an unrelated default formation when source has none.
+  const formKey = formation || "";
   const tags =
-    typeof TransfermarktSync !== "undefined" && TransfermarktSync.lineupTagsForFormation
-      ? TransfermarktSync.lineupTagsForFormation(formation)
-      : ["GK", "LB", "CB", "CB", "RB", "CM", "CM", "LW", "AM", "RW", "CF"];
+    formKey && typeof TransfermarktSync !== "undefined" && TransfermarktSync.lineupTagsForFormation
+      ? TransfermarktSync.lineupTagsForFormation(formKey)
+      : formKey
+        ? ["GK", "LB", "CB", "CB", "RB", "CM", "CM", "LW", "AM", "RW", "CF"]
+        : players.map((_, i) => (i === 0 ? "GK" : "CM"));
+  const uncertainPlacement = placementConfidence !== "source-formation-position";
   return players.slice(0, 11).map((tm, i) => {
     const roster = findRosterForTmPlayer(teamId, tm);
-    const name =
+    const sourceName =
       (typeof TransfermarktSync !== "undefined" && TransfermarktSync.toAsciiName
-        ? TransfermarktSync.toAsciiName(roster?.name || tm.name)
-        : roster?.name || tm.name) || tm.name;
+        ? TransfermarktSync.toAsciiName(tm.name)
+        : tm.name) || "";
+    const name =
+      roster && !roster._ambiguous
+        ? (typeof TransfermarktSync !== "undefined" && TransfermarktSync.toAsciiName
+            ? TransfermarktSync.toAsciiName(roster.name)
+            : roster.name) || sourceName
+        : sourceName;
     return {
       tag: tags[i] || "CM",
-      number: roster?.number ?? tm.number ?? "",
+      number: roster && !roster._ambiguous ? roster.number ?? tm.number ?? "" : tm.number ?? "",
       name,
+      sourceName,
+      playerId: roster && !roster._ambiguous ? roster.id : "",
       nationality: roster?.nationality ?? "",
       flag: roster?.flag ?? "",
       captain: Boolean(tm.captain),
       yellow: false,
       red: false,
       minutes: "",
+      placementConfidence: uncertainPlacement ? placementConfidence : "source-formation-position",
+      matchConfidence: roster?._matchConfidence || (name ? "unresolved" : "empty"),
+      unresolved: Boolean(!roster || roster._ambiguous),
     };
   });
 }
@@ -4598,50 +4968,50 @@ function pairSsSidesToHomeAway(parsed, homeTeamId, awayTeamId) {
 function setMwLineupFetchBusy(busy) {
   const btnBoth = $("#btnSsFetchBothLineups");
   const btnGoals = $("#btnTmFetchGoalsAssists");
+  const btnSsGoals = $("#btnSsFetchGoalsAssists");
+  const btnSsAll = $("#btnSsFetchAll");
+  const btnRefind = $("#btnSsRefindMatch");
   const sideBtns = $$("[data-ss-fetch-lineup]");
   if (btnBoth) {
     btnBoth.disabled = busy;
-    btnBoth.textContent = busy ? "Fetching…" : "Fetch both XIs from SofaScore";
+    btnBoth.textContent = busy ? "Fetching…" : "Fetch Lineups";
   }
   if (btnGoals) btnGoals.disabled = busy;
+  if (btnSsGoals) {
+    btnSsGoals.disabled = busy;
+    btnSsGoals.textContent = busy ? "Fetching…" : "Fetch Goals & Assists";
+  }
+  if (btnSsAll) {
+    btnSsAll.disabled = busy;
+    btnSsAll.textContent = busy ? "Fetching…" : "Fetch All Available";
+  }
+  if (btnRefind) btnRefind.disabled = busy;
   sideBtns.forEach((b) => {
     b.disabled = busy;
   });
 }
 
-async function resolveSsEventIdForEditor() {
-  const fromInput =
-    typeof SofaScoreSync !== "undefined" && SofaScoreSync.parseEventId
-      ? SofaScoreSync.parseEventId($("#matchSsId")?.value)
-      : String($("#matchSsId")?.value ?? "").trim().match(/^\d{4,}$/)?.[0] || "";
-  const editId = $("#matchEditId")?.value || matchEditId;
-  const local = editId ? state().matches.find((m) => m.id === editId) : null;
-  if (fromInput) return { eventId: fromInput, entity: null };
+async function resolveSsEventIdForMatch(match, { leagueId = "", timeHint = "", ignoreSaved = false } = {}) {
+  if (!match?.id || typeof SofaScoreSync === "undefined") return { eventId: "", entity: null };
+  const saved = SofaScoreSync.parseEventId?.(match.sofaScoreEventId) || "";
+  if (saved && !ignoreSaved) return { eventId: saved, entity: null };
 
-  const saved = SofaScoreSync.parseEventId?.(local?.sofaScoreEventId) || "";
-  if (saved) return { eventId: saved, entity: null };
-
-  const home = $("#matchHome")?.value;
-  const away = $("#matchAway")?.value;
-  const homeName = state().teams.find((t) => t.id === home)?.name || "";
-  const awayName = state().teams.find((t) => t.id === away)?.name || "";
+  const homeName = state().teams.find((t) => t.id === match.homeTeamId)?.name || "";
+  const awayName = state().teams.find((t) => t.id === match.awayTeamId)?.name || "";
   if (!homeName || !awayName) return { eventId: "", entity: null };
 
-  const time = $("#matchTime")?.value || local?.time || "";
-  const round =
-    Number($("#matchMw")?.value) ||
-    parseMwNumber(local?.matchday) ||
-    Number(FCDataStore.getLeagueMeta(leagueFilter)?.matchweek) ||
-    0;
+  const time = timeHint || match.time || "";
+  const lid = leagueId || match.leagueId || leagueFilter;
+  const round = parseMwNumber(match.matchday) || Number(FCDataStore.getLeagueMeta(lid)?.matchweek) || 0;
   const seasonYear = Number($("#tmMatchdaySeason")?.value) || Number(new Date().getFullYear());
   if (SofaScoreSync.fetchRoundEvents && round > 0) {
     try {
-      const roundEvents = await SofaScoreSync.fetchRoundEvents(leagueFilter, seasonYear, round);
+      const roundEvents = await SofaScoreSync.fetchRoundEvents(lid, seasonYear, round);
       const fromRound = SofaScoreSync.pickEventForTeams(roundEvents, {
         homeName,
         awayName,
         time,
-        leagueId: leagueFilter,
+        leagueId: lid,
         allowFuture: true,
       });
       if (fromRound?.id) return { eventId: String(fromRound.id), entity: fromRound };
@@ -4655,12 +5025,54 @@ async function resolveSsEventIdForEditor() {
     homeName,
     awayName,
     time,
-    leagueId: leagueFilter,
+    leagueId: lid,
   });
   return { eventId: picked?.id ? String(picked.id) : "", entity: picked || null };
 }
 
-async function fetchSofaScoreLineupsForEditor(sides = ["home", "away"]) {
+async function resolveSsEventIdForEditor({ ignoreSaved = false } = {}) {
+  const fromInput =
+    typeof SofaScoreSync !== "undefined" && SofaScoreSync.parseEventId
+      ? SofaScoreSync.parseEventId($("#matchSsId")?.value)
+      : String($("#matchSsId")?.value ?? "").trim().match(/^\d{4,}$/)?.[0] || "";
+  if (fromInput && !ignoreSaved) return { eventId: fromInput, entity: null };
+
+  const editId = $("#matchEditId")?.value || matchEditId;
+  const local = editId ? state().matches.find((m) => m.id === editId) : null;
+  if (!local) {
+    const home = $("#matchHome")?.value;
+    const away = $("#matchAway")?.value;
+    if (!home || !away) return { eventId: "", entity: null };
+    return resolveSsEventIdForMatch(
+      {
+        id: "draft",
+        homeTeamId: home,
+        awayTeamId: away,
+        time: $("#matchTime")?.value || "",
+        matchday: `MW ${Number($("#matchMw")?.value) || ""}`,
+        leagueId: leagueFilter,
+        sofaScoreEventId: "",
+      },
+      { timeHint: $("#matchTime")?.value || "", ignoreSaved: true },
+    );
+  }
+  return resolveSsEventIdForMatch(
+    { ...local, sofaScoreEventId: ignoreSaved ? "" : local.sofaScoreEventId },
+    {
+      timeHint: $("#matchTime")?.value || local.time || "",
+      ignoreSaved,
+    },
+  );
+}
+
+function writeSsEventIdToEditor(eventId) {
+  const id = String(eventId || "").trim();
+  if (!id) return;
+  const input = $("#matchSsId");
+  if (input) input.value = id;
+}
+
+async function fetchSofaScoreLineupsForEditor(sides = ["home", "away"], { forceRediscover = false } = {}) {
   if (typeof SofaScoreSync === "undefined") {
     return toast("SofaScore sync module failed to load");
   }
@@ -4673,13 +5085,30 @@ async function fetchSofaScoreLineupsForEditor(sides = ["home", "away"]) {
 
   setMwLineupFetchBusy(true);
   try {
-    const resolved = await resolveSsEventIdForEditor();
-    const eventId = resolved.eventId;
+    let resolved = await resolveSsEventIdForEditor({ ignoreSaved: forceRediscover });
+    let eventId = resolved.eventId;
     if (!eventId) {
       return toast("Paste a SofaScore match id/URL, or keep home/away names so search can find the fixture");
     }
 
-    const parsed = await SofaScoreSync.fetchAndParseLineups(eventId);
+    let parsed;
+    try {
+      parsed = await SofaScoreSync.fetchAndParseLineups(eventId);
+    } catch (firstErr) {
+      /* Saved/pasted id failed — rediscover from home/away + round, then retry once. */
+      if (forceRediscover) throw firstErr;
+      setMatchweekTmSyncStatusText?.(
+        `SofaScore id ${eventId} failed — searching for a backup match id…`,
+      );
+      toast(`SofaScore id ${eventId} failed — trying to re-find the match…`);
+      const backup = await resolveSsEventIdForEditor({ ignoreSaved: true });
+      if (!backup.eventId || backup.eventId === eventId) throw firstErr;
+      resolved = backup;
+      eventId = backup.eventId;
+      writeSsEventIdToEditor(eventId);
+      parsed = await SofaScoreSync.fetchAndParseLineups(eventId);
+    }
+
     if (resolved.entity?.homeTeam?.name) {
       parsed.home.teamName = parsed.home.teamName || resolved.entity.homeTeam.name;
       parsed.away.teamName = parsed.away.teamName || resolved.entity.awayTeam?.name || "";
@@ -4695,6 +5124,7 @@ async function fetchSofaScoreLineupsForEditor(sides = ["home", "away"]) {
     const parts = [];
     if (homeLineup?.length) parts.push(`home ${homeLineup.length}`);
     if (awayLineup?.length) parts.push(`away ${awayLineup.length}`);
+    writeSsEventIdToEditor(parsed.eventId || eventId);
     applyTmLineupsToEditor({
       homeLineup,
       awayLineup,
@@ -4705,9 +5135,50 @@ async function fetchSofaScoreLineupsForEditor(sides = ["home", "away"]) {
     });
     toast(`Fetched SofaScore XI — ${parts.join(" · ")}. Review pitch, then Save Match.`);
   } catch (err) {
-    toast(err?.message || "SofaScore lineup fetch failed");
+    toast(
+      `${err?.message || "SofaScore lineup fetch failed"} · Try Find SS match again, or use Transfermarkt for goals & assists`,
+    );
   } finally {
     setMwLineupFetchBusy(false);
+  }
+}
+
+async function rediscoverSofaScoreMatchForEditor() {
+  if (typeof SofaScoreSync === "undefined") {
+    return toast("SofaScore sync module failed to load");
+  }
+  if (!SofaScoreSync.isLocalProxyHost?.()) {
+    return toast("Run serve.bat locally — SofaScore search needs the local server proxy");
+  }
+  const home = $("#matchHome")?.value;
+  const away = $("#matchAway")?.value;
+  if (!home || !away) return toast("Choose home and away teams first");
+
+  const btn = $("#btnSsRefindMatch");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Finding…";
+  }
+  try {
+    const resolved = await resolveSsEventIdForEditor({ ignoreSaved: true });
+    if (!resolved.eventId) {
+      return toast("Could not re-find a SofaScore match for these teams — paste an id/URL manually");
+    }
+    writeSsEventIdToEditor(resolved.eventId);
+    const draft = readMwEditorDraft() || mwEditorDraft || {};
+    if (draft) {
+      draft.sofaScoreEventId = resolved.eventId;
+      stageMwEditorDraft({ ...draft, sofaScoreEventId: resolved.eventId });
+      syncOpenMwReviewDraft?.({ ...draft, sofaScoreEventId: resolved.eventId });
+    }
+    toast(`Updated SofaScore id to ${resolved.eventId} — click Fetch both XIs to load lineups`);
+  } catch (err) {
+    toast(err?.message || "SofaScore re-find failed");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Find SS match again";
+    }
   }
 }
 
@@ -4734,24 +5205,422 @@ async function fetchTransfermarktGoalsAssistsForEditor() {
     const existing = readGoalEventsFromDom();
     const replace =
       !existing.length ||
-      confirm("Replace current goal events with Transfermarkt scorers and assists?");
+      confirm(
+        "Replace current goal events with Transfermarkt scorers and assists?\n\nThis is a Transfermarkt backup — not Sofascore verification.",
+      );
     const n = applyTmGoalsToEditor(parsed.goals, {
       replace,
       tmMatchId: parsed.tmMatchId || matchId,
     });
-    toast(`Loaded ${n} goal event${n === 1 ? "" : "s"} from Transfermarkt (with assists where listed)`);
+    toast(`Loaded ${n} goal event${n === 1 ? "" : "s"} from Transfermarkt backup (with assists where listed)`);
   } catch (err) {
     toast(err?.message || "Transfermarkt goals fetch failed");
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "Fetch goals & assists";
+      btn.textContent = "TM goals & assists (backup)";
     }
     if (btnBoth) btnBoth.disabled = false;
   }
 }
 
+function readSsIdInputDescribed() {
+  const raw = String($("#matchSsId")?.value ?? "").trim();
+  if (typeof SofaScoreSync !== "undefined" && SofaScoreSync.describeEventIdInput) {
+    return SofaScoreSync.describeEventIdInput(raw);
+  }
+  const id =
+    typeof SofaScoreSync !== "undefined" && SofaScoreSync.parseEventId
+      ? SofaScoreSync.parseEventId(raw)
+      : raw.match(/^\d{4,}$/)?.[0] || "";
+  return id
+    ? { ok: true, eventId: id, reason: "numeric-id" }
+    : { ok: false, eventId: "", reason: "unresolved", message: "Could not resolve Sofascore event id" };
+}
+
+async function fetchSofaScoreGoalsAssistsForEditor() {
+  if (typeof SofaScoreSync === "undefined") {
+    return toast("SofaScore sync module failed to load");
+  }
+  if (!SofaScoreSync.isLocalProxyHost?.()) {
+    return toast("Run serve.bat locally — Sofascore goals fetch needs the local server proxy");
+  }
+  const described = readSsIdInputDescribed();
+  if (!described.ok && described.reason === "unsupported-match-code") {
+    return toast(described.message || "Custom match codes are not Sofascore event ids");
+  }
+  setMwLineupFetchBusy(true);
+  try {
+    let resolved = await resolveSsEventIdForEditor({ ignoreSaved: false });
+    let eventId = resolved.eventId || described.eventId;
+    if (!eventId) {
+      return toast("Paste a Sofascore event id/URL, or use Find SS match again");
+    }
+    // Validate against editor teams when entity available
+    if (resolved.entity && typeof SofaScoreSync.validateEventAgainstFixture === "function") {
+      const home = $("#matchHome")?.value;
+      const away = $("#matchAway")?.value;
+      const homeName = state().teams.find((t) => t.id === home)?.name || "";
+      const awayName = state().teams.find((t) => t.id === away)?.name || "";
+      const v = SofaScoreSync.validateEventAgainstFixture(resolved.entity, {
+        homeName,
+        awayName,
+        leagueId: leagueFilter,
+      });
+      if (!v.softOk) {
+        if (
+          !confirm(
+            `Sofascore event ${eventId} does not match this fixture (${(v.reasons || []).join(", ")}).\n\nContinue anyway?`,
+          )
+        ) {
+          return;
+        }
+      }
+    }
+    writeSsEventIdToEditor(eventId);
+    const goals = await SofaScoreSync.fetchAndParseIncidents(eventId);
+    const existing = readGoalEventsFromDom();
+    const merged =
+      typeof SofaScoreSync.mergeGoalEventsConservative === "function"
+        ? SofaScoreSync.mergeGoalEventsConservative(existing, goals, { applyConflicts: false })
+        : { goalEvents: goals, comparison: { conflicts: [] } };
+    if (merged.comparison?.incompleteFetch) {
+      return toast("Sofascore returned no goals — existing goal events were kept");
+    }
+    if (merged.comparison?.conflicts?.length) {
+      const applyConflicts = confirm(
+        `${merged.comparison.conflicts.length} goal conflict(s) vs saved data. OK = keep saved on conflicts (still merge new). Cancel = abort.`,
+      );
+      if (!applyConflicts) return;
+    }
+    const draft = readMwEditorDraft() || {};
+    draft.goalEvents = tmGoalsForSave(merged.goalEvents);
+    draft.sofaScoreEventId = eventId;
+    const kick =
+      resolved.entity && SofaScoreSync.kickoffFieldsFromEntity
+        ? SofaScoreSync.kickoffFieldsFromEntity(resolved.entity)
+        : null;
+    if (kick) {
+      draft.startTimestamp = kick.startTimestamp;
+      draft.dateIso = kick.dateIso;
+      draft.time = kick.time;
+      draft.kickoff = kick.kickoff;
+      draft.kickoffKind = "confirmed";
+      if ($("#matchTime") && kick.time) $("#matchTime").value = kick.time;
+    }
+    const hs = draft.goalEvents.filter((g) => g.side === "home" && g.type !== "og").length;
+    const as = draft.goalEvents.filter((g) => g.side === "away" && g.type !== "og").length;
+    const ogHome = draft.goalEvents.filter((g) => g.side === "home" && g.type === "og").length;
+    const ogAway = draft.goalEvents.filter((g) => g.side === "away" && g.type === "og").length;
+    draft.score = [hs + ogAway, as + ogHome];
+    if (draft.status === "NS" && draft.score[0] + draft.score[1] > 0) draft.status = "FT";
+    draft.fetchComponents = { ...(draft.fetchComponents || {}), goals: "retrieved" };
+    draft.goalFetchComparison = merged.comparison;
+    stageMwEditorDraft(draft);
+    syncOpenMwReviewDraft?.(draft);
+    renderPanel();
+    toast(
+      `Sofascore goals staged (${draft.goalEvents.length}) — review assists, then Save Match${
+        merged.comparison?.conflicts?.length ? ` · ${merged.comparison.conflicts.length} conflict(s) kept saved` : ""
+      }`,
+    );
+  } catch (err) {
+    toast(err?.message || "Sofascore goals fetch failed");
+  } finally {
+    setMwLineupFetchBusy(false);
+  }
+}
+
+async function fetchSofaScoreAllForEditor() {
+  await fetchSofaScoreGoalsAssistsForEditor();
+  await fetchSofaScoreLineupsForEditor(["home", "away"]);
+}
+
+function mwVerifySummaryHtml() {
+  const res = mwVerifyResult;
+  if (!res || res.leagueId !== leagueFilter) return "";
+  const s = res.summary || {};
+  const filters = [
+    ["all", "All discrepancies"],
+    ["kickoff", "Date & kickoff"],
+    ["result", "Result"],
+    ["goals", "Goals & assists"],
+    ["formation", "Formation"],
+    ["lineups", "Starting XI"],
+    ["event", "Event identity"],
+    ["failed", "Fetch failure"],
+  ];
+  const filterBtns = filters
+    .map(
+      ([id, label]) =>
+        `<button type="button" class="mw-btn-ghost players-auto-btn${mwVerifyFilter === id ? " is-active" : ""}" data-mw-verify-filter="${id}">${esc(label)}</button>`,
+    )
+    .join("");
+  const rows = (res.fixtures || [])
+    .filter((f) => {
+      if (mwVerifyFilter === "all") return f.status !== "matched";
+      if (mwVerifyFilter === "failed") return f.status === "failed" || f.issues?.includes("fetch-failed");
+      return (f.issues || []).some((i) => i.startsWith(mwVerifyFilter) || i.includes(mwVerifyFilter));
+    })
+    .slice(0, 40)
+    .map((f) => {
+      const title = `${f.homeName || "?"} vs ${f.awayName || "?"}`;
+      return `<li class="players-tm-sync__item">
+        <div class="players-tm-sync__copy">
+          <strong>${esc(title)}</strong>
+          <span class="players-tm-sync__meta">${esc(f.status)} · ${(f.issues || []).join(", ") || "—"}</span>
+        </div>
+        <div class="players-tm-sync__actions">
+          ${f.matchId ? `<button type="button" class="mw-btn-ghost players-tm-sync__apply" data-mw-verify-open="${esc(f.matchId)}">Open</button>` : ""}
+          ${f.matchId ? `<button type="button" class="mw-btn-ghost" data-mw-verify-apply="${esc(f.matchId)}" title="Stage fetched corrections into review draft — not saved">Apply to draft</button>` : ""}
+        </div>
+      </li>`;
+    })
+    .join("");
+  return `<div class="mw-verify-summary" id="mwVerifySummary">
+    <p class="mw-verify-summary__title"><strong>Verify MW ${esc(String(res.matchweek))}</strong> · read-only comparison (not the Verified checkbox)</p>
+    <p class="admin-muted mb-1">${s.total || 0} in scope · ${s.checked || 0} checked · ${s.matched || 0} matched · ${s.discrepancy || 0} discrepancy · ${s.partial || 0} partial · ${s.unavailable || 0} unavailable · ${s.failed || 0} failed · ${s.review || 0} review</p>
+    <div class="d-flex flex-wrap gap-1 mb-2">${filterBtns}</div>
+    <ul class="players-tm-sync__list">${rows || `<li class="admin-muted">No rows for this filter.</li>`}</ul>
+  </div>`;
+}
+
+function compareMatchForVerify(saved, enrich, fix) {
+  const issues = [];
+  if (fix?.ssAmbiguous) issues.push("event-ambiguous");
+  if (!fix?.sofaScoreEventId) issues.push("event-missing");
+  if (enrich?.error) issues.push("fetch-failed");
+  const kick = enrich?.kickoff || (fix?.startTimestamp ? { startTimestamp: fix.startTimestamp, dateIso: fix.dateIso } : null);
+  if (kick?.startTimestamp && saved?.startTimestamp && Number(kick.startTimestamp) !== Number(saved.startTimestamp)) {
+    issues.push("kickoff-discrepancy");
+  } else if (kick?.dateIso && saved?.dateIso && kick.dateIso !== saved.dateIso) {
+    issues.push("kickoff-discrepancy");
+  } else if (kick?.startTimestamp && !saved?.startTimestamp) {
+    issues.push("kickoff-missing-saved");
+  }
+  const fetchedGoals = enrich?.goalEvents || [];
+  if (enrich && !enrich.error) {
+    if (typeof SofaScoreSync !== "undefined" && SofaScoreSync.compareGoalEvents) {
+      const cmp = SofaScoreSync.compareGoalEvents(saved?.goalEvents || [], fetchedGoals);
+      if (cmp.conflicts.length) issues.push("goals-conflict");
+      if (cmp.onlyFetched.length) issues.push("goals-new");
+      if (cmp.onlySaved.length && fetchedGoals.length) issues.push("goals-missing-in-source");
+      const assistGap = fetchedGoals.some(
+        (g) => g.assist && !(saved?.goalEvents || []).some((s) => String(s.assist || "") === String(g.assist)),
+      );
+      if (assistGap) issues.push("goals-assist");
+    }
+  } else if (!enrich) {
+    issues.push("source-unavailable");
+  }
+  if (enrich?.lineups) {
+    const homeCmp =
+      typeof SofaScoreSync !== "undefined" && SofaScoreSync.compareLineupSides
+        ? SofaScoreSync.compareLineupSides(saved?.lineups?.home, enrich.lineups.home)
+        : null;
+    const awayCmp =
+      typeof SofaScoreSync !== "undefined" && SofaScoreSync.compareLineupSides
+        ? SofaScoreSync.compareLineupSides(saved?.lineups?.away, enrich.lineups.away)
+        : null;
+    if (homeCmp && (homeCmp.onlyFetched.length || homeCmp.onlySaved.length || homeCmp.orderMismatch)) {
+      issues.push("lineups-home");
+      if (homeCmp.orderMismatch) issues.push("formation-arrangement");
+    }
+    if (awayCmp && (awayCmp.onlyFetched.length || awayCmp.onlySaved.length || awayCmp.orderMismatch)) {
+      issues.push("lineups-away");
+    }
+    const sf0 = String(saved?.formation?.[0] || "").trim();
+    const ff0 = String(enrich.lineups.home?.formation || "").trim();
+    if (sf0 && ff0 && sf0 !== ff0 && sf0 !== "—") issues.push("formation-home");
+    const sf1 = String(saved?.formation?.[1] || "").trim();
+    const ff1 = String(enrich.lineups.away?.formation || "").trim();
+    if (sf1 && ff1 && sf1 !== ff1 && sf1 !== "—") issues.push("formation-away");
+  }
+  let status = "matched";
+  if (issues.includes("fetch-failed")) status = "failed";
+  else if (issues.includes("source-unavailable") || issues.includes("event-missing")) status = "unavailable";
+  else if (issues.includes("event-ambiguous")) status = "review";
+  else if (issues.length) status = issues.some((i) => i.includes("missing") || i.includes("partial")) ? "partial" : "discrepancy";
+  return { status, issues, enrich, fix };
+}
+
+async function verifySelectedMatchweek() {
+  if (typeof SofaScoreSync === "undefined") {
+    return toast("SofaScore sync module failed to load");
+  }
+  if (!SofaScoreSync.isLocalProxyHost?.()) {
+    return toast("Run serve.bat locally — Verify Matchweek needs the local server proxy");
+  }
+  const meta = FCDataStore.getLeagueMeta(leagueFilter);
+  const mwFromInput = Number($("#mwNum")?.value);
+  const matchweek = Number.isInteger(mwFromInput) && mwFromInput > 0 ? mwFromInput : meta.matchweek ?? 36;
+  const season = Number($("#tmMatchdaySeason")?.value ?? tmMatchdaySeason);
+  const mwTag = `MW ${matchweek}`;
+  const weekMatches =
+    typeof filterMatchesForLeagueWeek === "function"
+      ? filterMatchesForLeagueWeek(state().matches, leagueFilter, matchweek)
+      : state().matches.filter((m) => m.leagueId === leagueFilter && m.matchday === mwTag);
+  if (!weekMatches.length) return toast("No saved fixtures in this matchweek to verify");
+  if (
+    !confirm(
+      `Verify MW ${matchweek} (${weekMatches.length} saved fixtures)?\n\nCompares saved records to fresh Sofascore data.\nDoes not modify saved matches or create fixtures.\nNothing is saved until you Apply to draft and Save Match.`,
+    )
+  ) {
+    return;
+  }
+  if (!beginMwImportBusy(`Verify MW ${matchweek}…`)) return;
+  try {
+    const fixtureBases = weekMatches.map((m) => ({
+      matchId: m.id,
+      homeTeamId: m.homeTeamId,
+      awayTeamId: m.awayTeamId,
+      homeName: state().teams.find((t) => t.id === m.homeTeamId)?.name || "",
+      awayName: state().teams.find((t) => t.id === m.awayTeamId)?.name || "",
+      time: m.time || "",
+      startTimestamp: m.startTimestamp,
+      dateIso: m.dateIso,
+      sofaScoreEventId: m.sofaScoreEventId,
+      seasonYear: season,
+      round: matchweek,
+      base: m,
+    }));
+    let roundEvents = [];
+    try {
+      roundEvents = await SofaScoreSync.fetchRoundEvents(leagueFilter, season, matchweek);
+    } catch (err) {
+      console.warn("Verify round failed", err);
+    }
+    const mapped = SofaScoreSync.matchRoundEventsToFixtures(roundEvents, fixtureBases, {
+      leagueId: leagueFilter,
+    });
+    const withIds = mapped.filter((f) => f.sofaScoreEventId && !f.ssAmbiguous);
+    const enrichRows = withIds.length
+      ? await SofaScoreSync.fetchWeekEnrichment(
+          withIds.map((f) => f.sofaScoreEventId),
+          { lineups: true },
+        )
+      : [];
+    const byEvent = new Map(enrichRows.map((r) => [String(r.eventId), r]));
+    const fixtures = [];
+    const summary = {
+      total: weekMatches.length,
+      checked: 0,
+      matched: 0,
+      discrepancy: 0,
+      partial: 0,
+      unavailable: 0,
+      failed: 0,
+      review: 0,
+    };
+    for (const fix of mapped) {
+      const saved = weekMatches.find((m) => m.id === fix.matchId);
+      const enrich = fix.sofaScoreEventId ? byEvent.get(String(fix.sofaScoreEventId)) : null;
+      const row = compareMatchForVerify(saved, enrich, fix);
+      summary.checked += 1;
+      if (row.status === "matched") summary.matched += 1;
+      else if (row.status === "discrepancy") summary.discrepancy += 1;
+      else if (row.status === "partial") summary.partial += 1;
+      else if (row.status === "unavailable") summary.unavailable += 1;
+      else if (row.status === "failed") summary.failed += 1;
+      else if (row.status === "review") summary.review += 1;
+      fixtures.push({
+        matchId: fix.matchId,
+        homeName: fix.homeName,
+        awayName: fix.awayName,
+        status: row.status,
+        issues: row.issues,
+        enrich,
+        fix,
+        savedSnapshotAt: Date.now(),
+        savedFingerprint: JSON.stringify({
+          score: saved?.score,
+          time: saved?.time,
+          startTimestamp: saved?.startTimestamp,
+          goals: saved?.goalEvents,
+          formation: saved?.formation,
+        }),
+      });
+    }
+    mwVerifyResult = { leagueId: leagueFilter, matchweek, season, summary, fixtures, at: Date.now() };
+    mwVerifyFilter = "all";
+    mwImportWorkspaceOpen = true;
+    toast(
+      `Verify MW ${matchweek}: ${summary.matched} matched · ${summary.discrepancy} discrepancy · ${summary.failed} failed (not saved)`,
+    );
+    renderPanel();
+  } catch (err) {
+    console.error(err);
+    toast(String(err?.message || err).slice(0, 180));
+  } finally {
+    endMwImportBusy();
+  }
+}
+
+function applyMwVerifyCorrectionToDraft(matchId) {
+  const res = mwVerifyResult;
+  if (!res || res.leagueId !== leagueFilter) return toast("Run Verify Matchweek first");
+  const row = (res.fixtures || []).find((f) => f.matchId === matchId);
+  if (!row) return toast("Verification row not found");
+  const saved = state().matches.find((m) => m.id === matchId);
+  if (!saved) return toast("Match not found");
+  const fingerprint = JSON.stringify({
+    score: saved.score,
+    time: saved.time,
+    startTimestamp: saved.startTimestamp,
+    goals: saved.goalEvents,
+    formation: saved.formation,
+  });
+  if (row.savedFingerprint && row.savedFingerprint !== fingerprint) {
+    return toast("Match changed since verification — re-run Verify Matchweek before applying");
+  }
+  if (!row.enrich || (row.enrich.error && !(row.enrich.goalEvents || []).length && !row.enrich.lineups)) {
+    return toast("No usable fetched data for this fixture — unavailable source will not clear saved values");
+  }
+  const applied = applySsEnrichmentToDraft(
+    cloneMwReviewValue(saved),
+    {
+      eventId: row.fix?.sofaScoreEventId || saved.sofaScoreEventId,
+      goalEvents: row.enrich.goalEvents,
+      lineups: row.enrich.lineups,
+      error: row.enrich.error || "",
+      ssEntity: row.fix?.ssEntity,
+      kickoff: row.fix?.startTimestamp
+        ? {
+            startTimestamp: row.fix.startTimestamp,
+            dateIso: row.fix.dateIso,
+            time:
+              typeof SofaScoreSync !== "undefined" && SofaScoreSync.formatKickoffMyt
+                ? SofaScoreSync.formatKickoffMyt(row.fix.startTimestamp)?.timeLabel
+                : saved.time,
+            kickoff:
+              typeof SofaScoreSync !== "undefined" && SofaScoreSync.formatKickoffMyt
+                ? SofaScoreSync.formatKickoffMyt(row.fix.startTimestamp)?.clock
+                : "",
+          }
+        : null,
+      components: row.enrich.components,
+    },
+    { applyGoals: true, applyLineups: true },
+  );
+  upsertMwReviewItem({
+    mode: "update",
+    existingId: matchId,
+    source: "mw-verify",
+    reviewed: false,
+    leagueId: leagueFilter,
+    draft: applied.draft,
+    localSnapshot: cloneMwReviewValue(saved),
+    changes: [...new Set([...(applied.changeTags || []), "verify"])],
+  });
+  toast("Verification corrections staged in review queue — Save Match to persist");
+  refreshMatchweekPartial?.(["queue", "nav"]) || renderPanel();
+}
+
 function matchweekFixtureToolbarHtml(teams) {
+  const filterNote =
+    mwClubFilter || String(mwFixtureSearch || "").trim() || (mwStatusFilter && mwStatusFilter !== "all")
+      ? `<p class="mw-auto-sort-note admin-muted">Auto Sort always uses the full selected matchweek — not only the filtered list.</p>`
+      : "";
   return `<div class="mw-fixture-toolbar">
     ${matchweekClubFilterHtml(teams)}
     ${matchweekSearchFieldHtml()}
@@ -4759,7 +5628,103 @@ function matchweekFixtureToolbarHtml(teams) {
       ${entryReviewFilterHtml()}
       ${matchweekStatusFilterHtml()}
     </div>
+    <div class="mw-fixture-toolbar__actions">
+      <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwAutoSortFixtures" title="Arrange all fixtures in this matchweek by date and kickoff time">Auto Sort Fixtures</button>
+    </div>
+    ${filterNote}
   </div>`;
+}
+
+/**
+ * Auto Sort Fixtures — chronological order for the selected league + matchweek only.
+ * Persists via existing sortOrder / reorderMatches. Does not invent dates or times.
+ */
+function autoSortSelectedMatchweekFixtures() {
+  const isWc = typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter);
+  if (isWc) {
+    toast("Auto Sort uses all fixtures for World Cup leagues (no matchweek filter)");
+  }
+  if (!confirmLeaveMwEditorIfDirty("You have unsaved fixture edits.\n\nAuto Sort only changes order and will not save those edits. Continue?")) {
+    return;
+  }
+  const meta = FCDataStore.getLeagueMeta(leagueFilter);
+  const weekNum = meta.matchweek ?? 36;
+  const weekMatches =
+    typeof filterMatchesForLeagueWeek === "function"
+      ? filterMatchesForLeagueWeek(state().matches, leagueFilter, weekNum)
+      : (state().matches || []).filter((m) => m.leagueId === leagueFilter && m.matchday === `MW ${weekNum}`);
+
+  if (!weekMatches.length) {
+    toast("No fixtures in this matchweek to sort");
+    return;
+  }
+
+  const weekIds = new Set(weekMatches.map((m) => m.id));
+  const dirtyWorkspace = Object.keys(mwWorkspaceDrafts || {}).some((id) => weekIds.has(id));
+  if (dirtyWorkspace) {
+    if (
+      !confirm(
+        "You have unsaved Matchweek workspace edits.\n\nAuto Sort only changes fixture order and will not save those edits. Continue?",
+      )
+    ) {
+      return;
+    }
+  }
+
+  const sorted =
+    typeof sortFixturesChronologically === "function"
+      ? sortFixturesChronologically(weekMatches)
+      : weekMatches.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const orderedIds = sorted.map((m) => m.id).filter(Boolean);
+  if (!orderedIds.length || typeof FCDataStore.reorderMatches !== "function") {
+    toast("Could not update fixture order");
+    return;
+  }
+
+  const undated = sorted.filter((m) => {
+    const parts = typeof parseFixtureScheduleParts === "function" ? parseFixtureScheduleParts(m) : null;
+    return !parts?.hasDate;
+  }).length;
+  const missingKickoff = sorted.filter((m) => {
+    const parts = typeof parseFixtureScheduleParts === "function" ? parseFixtureScheduleParts(m) : null;
+    return parts?.hasDate && !parts?.hasClock;
+  }).length;
+
+  const beforeIds = weekMatches.map((m) => m.id).join("|");
+  const afterIds = orderedIds.join("|");
+  if (beforeIds === afterIds) {
+    const notes = [];
+    if (undated) notes.push(`${undated} without a parseable date`);
+    if (missingKickoff) notes.push(`${missingKickoff} without kickoff time`);
+    toast(
+      notes.length
+        ? `Order unchanged · ${notes.join(" · ")}`
+        : "Fixtures already in chronological order",
+    );
+    return;
+  }
+
+  const result = FCDataStore.reorderMatches(orderedIds);
+  if (!result?.ok) {
+    toast(result?.error?.message || "Could not save fixture order — previous order kept");
+    return;
+  }
+
+  syncToAppArrays();
+  const filterActive =
+    Boolean(mwClubFilter) ||
+    Boolean(String(mwFixtureSearch || "").trim()) ||
+    (mwStatusFilter && mwStatusFilter !== "all");
+  const scopeNote = filterActive ? " (full MW; filters still apply to the list)" : "";
+  const warnBits = [];
+  if (undated) warnBits.push(`${undated} undated at end`);
+  if (missingKickoff) warnBits.push(`${missingKickoff} without kickoff`);
+  toast(
+    `Auto-sorted ${orderedIds.length} fixtures in MW ${weekNum}${scopeNote}${
+      warnBits.length ? ` · ${warnBits.join(" · ")}` : ""
+    }`,
+  );
+  refreshMatchweekPartial(["fixtures", "nav", "stats"]);
 }
 
 function clubLineupXiListHtml(lineup) {
@@ -4944,7 +5909,7 @@ function renderMatchweekWorkspace(matches) {
       <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSaveMwWorkspaceWeek"${weekList.length ? "" : " disabled"}>Save week${dirtyN ? ` (${dirtyN})` : ""}</button>
     </div>`;
   if (!weekList.length) {
-    return `${toolbar}<div class="matchweek-empty"><p class="matchweek-empty__title">No fixtures this week</p><p class="matchweek-empty__text">Fetch gameweek or add fixtures first.</p></div>`;
+    return `${toolbar}<div class="matchweek-empty"><p class="matchweek-empty__title">No fixtures this week</p><p class="matchweek-empty__text">Import this week or add fixtures first.</p></div>`;
   }
   const rows = weekList
     .map((raw) => {
@@ -4991,7 +5956,12 @@ function renderMatchweekWorkspace(matches) {
             <div class="mw-field mb-0"><label>Kickoff / day</label><input class="mw-input" type="text" data-ws-time value="${esc(match.time ?? "")}" /></div>
             <div class="mw-field mb-0"><label>Status</label>
               <div class="mw-select-wrap"><select class="mw-select" data-ws-status>
-                ${["NS", "LIVE", "HT", "FT", "POSTP"].map((s) => `<option value="${s}"${String(match.status || "NS").toUpperCase() === s ? " selected" : ""}>${s}</option>`).join("")}
+                ${["NS", "LIVE", "FT", "AET", "PEN", "POSTP"].map((s) => {
+                  const raw = String(match.status || "NS").toUpperCase();
+                  const cur = raw === "HT" ? "LIVE" : raw === "POSTPONED" ? "POSTP" : raw;
+                  const label = s === "NS" ? "NS (upcoming)" : s === "POSTP" ? "POSTP (postponed)" : s;
+                  return `<option value="${s}"${cur === s ? " selected" : ""}>${label}</option>`;
+                }).join("")}
               </select></div>
             </div>
             <div class="mw-field mb-0"><label>SofaScore event id</label><input class="mw-input" type="text" data-ws-ss-id value="${esc(ssId)}" placeholder="e.g. 12436888" /></div>
@@ -5127,13 +6097,14 @@ function mwFixtureCardHtml(match, { clubWeeks = false } = {}) {
   const scoreHome = match.score?.[0] ?? 0;
   const scoreAway = match.score?.[1] ?? 0;
   const showScore = bucket !== "NS" || Number(scoreHome) + Number(scoreAway) > 0 || goals > 0;
+  const dragBlocked = clubWeeks || mwFixtureDragBlockedByFilters();
 
   return `
-        <div class="col-12 col-lg-6 mw-fixture-sort" data-match-id="${esc(match.id)}" draggable="${clubWeeks ? "false" : "true"}">
+        <div class="col-12 col-lg-6 mw-fixture-sort" data-match-id="${esc(match.id)}" draggable="${dragBlocked ? "false" : "true"}">
         <article class="mw-fixture-card h-100 mw-fixture-card--${esc(bucket.toLowerCase())}${active ? " is-active" : ""}${attention ? " is-attention" : ""}">
           <div class="mw-fixture-card__stripe" aria-hidden="true"></div>
           <div class="mw-fixture-top">
-            ${clubWeeks ? "" : `<span class="player-drag-handle mw-fixture-drag" title="Drag to reorder" aria-hidden="true">⋮⋮</span>`}
+            ${dragBlocked ? "" : `<span class="player-drag-handle mw-fixture-drag" title="Drag to reorder" aria-hidden="true">⋮⋮</span>`}
             <span class="mw-fixture-day">${esc(match.time ?? "—")}</span>
             ${fixtureStatusBadgeHtml(match)}
             ${fixtureAttentionBadgeHtml(match)}
@@ -5192,9 +6163,34 @@ function mwFixturePositionProgressChip(match, teamId, sideLabel) {
   return `<span class="mw-pos-progress" title="${esc(title)}"><span class="mw-pos-progress__side">${esc(sideLabel)}</span> <strong>${esc(prog.ratioLabel)}</strong>${esc(incomplete)}${esc(openBit)}</span>`;
 }
 
+function mwFixtureManualXiNoticeHtml(match, ht, at) {
+  const homeManual = lineupManualEntries(match?.homeTeamId, match?.lineups?.home);
+  const awayManual = lineupManualEntries(match?.awayTeamId, match?.lineups?.away);
+  const total = homeManual.length + awayManual.length;
+  if (!total) return "";
+  const parts = [];
+  if (homeManual.length) {
+    parts.push(
+      `Home · ${ht?.name || "Home"}: ${homeManual.map((m) => m.name).join(", ")}`,
+    );
+  }
+  if (awayManual.length) {
+    parts.push(
+      `Away · ${at?.name || "Away"}: ${awayManual.map((m) => m.name).join(", ")}`,
+    );
+  }
+  const title =
+    "Saved starting XI includes manual (non-roster) names. They stay on the public lineup but are not roster position records — record or review in Match Logs / Matchweek.";
+  return `<div class="mw-pos-manual-xi" title="${esc(title)}" role="status">
+      <span class="mw-pos-manual-xi__badge">Manual XI</span>
+      <span class="mw-pos-manual-xi__text"><strong>${total}</strong> manual player${total === 1 ? "" : "s"} in saved lineup — not on current roster · ${esc(parts.join(" · "))}</span>
+    </div>`;
+}
+
 function mwFixturePositionActionsHtml(match, ht, at) {
   const completed = p9d()?.isFixtureCompletedForPositions?.(match) ?? ["FT", "AET", "PEN", "AWD"].includes(String(match?.status || "").toUpperCase());
   const focus = phase9dContext?.focusMatchId === match.id || matchEditId === match.id;
+  const manualXi = mwFixtureManualXiNoticeHtml(match, ht, at);
   const progress =
     completed
       ? `<div class="mw-pos-progress-row" aria-label="Position recording progress">
@@ -5206,15 +6202,17 @@ function mwFixturePositionActionsHtml(match, ht, at) {
     return `<div class="mw-fixture-pos-actions">
       <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" disabled title="Available after FT / AET / PEN / AWD">Record player positions</button>
       <span class="admin-muted mw-fixture-pos-hint">Finish the fixture first</span>
+      ${manualXi}
     </div>`;
   }
-  return `<div class="mw-fixture-pos-actions${focus ? " is-focus" : ""}">
+  return `<div class="mw-fixture-pos-actions${focus ? " is-focus" : ""}${manualXi ? " has-manual-xi" : ""}">
       <span class="mw-fixture-pos-label">Record player positions</span>
       <div class="mw-fixture-pos-btns">
         <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-record-pos-match="${esc(match.id)}" data-record-pos-side="home" title="Open ${esc(ht?.name || "home")} match-position workspace">Home · ${esc(ht?.name || "Home")}</button>
         <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-record-pos-match="${esc(match.id)}" data-record-pos-side="away" title="Open ${esc(at?.name || "away")} match-position workspace">Away · ${esc(at?.name || "Away")}</button>
       </div>
       ${progress}
+      ${manualXi}
     </div>`;
 }
 
@@ -5305,12 +6303,16 @@ function leagueFeatureValue(id, fid) {
 
 function leaguesStats(all) {
   const teamCount = state().teams.length;
-  const matchCount = state().matches.length;
+  const transferCount = (state().transfers || []).reduce(
+    (n, block) => n + ["in", "out", "promoted", "loanReturn", "loanRecall"].reduce((m, key) => m + ((block[key] || []).length), 0),
+    0,
+  );
   const playerCount = state().players.length;
   return {
     leagues: all.length,
     teams: teamCount,
-    matches: matchCount,
+    matches: transferCount,
+    transfers: transferCount,
     players: playerCount,
   };
 }
@@ -5319,7 +6321,7 @@ function leaguesStatChipsHtml(stats) {
   return `<div class="leagues-stat-row" aria-label="Leagues summary">
     <span class="leagues-stat-chip leagues-stat-chip--leagues"><span class="leagues-stat-chip__label">Leagues</span><span class="leagues-stat-chip__val">${stats.leagues}</span></span>
     <span class="leagues-stat-chip leagues-stat-chip--teams"><span class="leagues-stat-chip__label">Teams</span><span class="leagues-stat-chip__val">${stats.teams}</span></span>
-    <span class="leagues-stat-chip leagues-stat-chip--matches"><span class="leagues-stat-chip__label">Matches</span><span class="leagues-stat-chip__val">${stats.matches}</span></span>
+    <span class="leagues-stat-chip leagues-stat-chip--matches"><span class="leagues-stat-chip__label">Transfers</span><span class="leagues-stat-chip__val">${stats.transfers ?? stats.matches}</span></span>
     <span class="leagues-stat-chip leagues-stat-chip--players"><span class="leagues-stat-chip__label">Players</span><span class="leagues-stat-chip__val">${stats.players}</span></span>
   </div>`;
 }
@@ -5341,7 +6343,8 @@ function leagueEmblemStyle(ui) {
 function leagueCardHtml(l) {
   const lui = leagueUiValue(l.id);
   const teamCount = state().teams.filter((t) => t.leagueId === l.id).length;
-  const matchCount = state().matches.filter((m) => m.leagueId === l.id).length;
+  const transferBlock = (state().transfers || []).find((b) => b.leagueId === l.id);
+  const matchCount = ["in", "out", "promoted", "loanReturn", "loanRecall"].reduce((n, key) => n + ((transferBlock?.[key] || []).length), 0);
   const playerCount = state().players.filter((p) => {
     const team = state().teams.find((t) => t.id === p.teamId);
     return team?.leagueId === l.id;
@@ -5357,7 +6360,7 @@ function leagueCardHtml(l) {
       </div>
     </div>
     <div class="lg-card__stats">
-      <span class="lg-card__stat"><span class="lg-card__stat-val">${matchCount}</span><span class="lg-card__stat-label">Matches</span></span>
+      <span class="lg-card__stat"><span class="lg-card__stat-val">${matchCount}</span><span class="lg-card__stat-label">Transfers</span></span>
       <span class="lg-card__stat"><span class="lg-card__stat-val">${playerCount}</span><span class="lg-card__stat-label">Players</span></span>
     </div>
     <div class="lg-card__actions">
@@ -5509,7 +6512,7 @@ function panelLeagues() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Competitions</p>
             <h2 class="mw-heading">Leagues</h2>
-            <p class="mw-lead">Create a league, set its accent and icon, then build its teams, players, and matchweeks. Turn sections and fields on or off per league.</p>
+            <p class="mw-lead">Create a league, set its accent and icon, then build its teams and players. Turn sections and fields on or off per league.</p>
             ${all.length ? leaguesStatChipsHtml(stats) : ""}
           </div>
           <aside class="mw-hero__aside">
@@ -5528,14 +6531,14 @@ function panelLeagues() {
           <div class="mw-card-head__icon mw-card-head__icon--leagues" aria-hidden="true"></div>
           <div>
             <h3>All leagues</h3>
-            <p>Edit accents and features or remove a league. Deleting also removes its teams, players, fixtures, and all related data.</p>
+            <p>Edit accents and features or remove a league. Deleting also removes its teams, players, and transfers.</p>
           </div>
         </div>
         <div class="leagues-list-wrap">
           <div class="leagues-list" id="leaguesList">${listBody}</div>
         </div>
         <div class="lg-delete-confirm admin-hidden" id="lgDeleteConfirm">
-          <p class="lg-delete-confirm__lead"><strong>This cannot be undone.</strong> Deleting a league also removes its teams, players, fixtures, standings, scorers, and transfers.</p>
+          <p class="lg-delete-confirm__lead"><strong>This cannot be undone.</strong> Deleting a league also removes its teams, players, and transfers.</p>
           <p class="lg-delete-confirm__stats admin-muted" id="lgDeleteConfirmStats"></p>
           <div class="mw-field">
             <label for="lgDeleteConfirmName">Type the league name to confirm</label>
@@ -5908,6 +6911,71 @@ function tmMatchdayScoreLabel(score) {
   return `${score[0]}–${score[1]}`;
 }
 
+function mwTmCompareCacheKey(leagueId, season, matchweek) {
+  return `${leagueId}|${season}|${matchweek}`;
+}
+
+function getCachedTmCompare(leagueId, season, matchweek) {
+  const key = mwTmCompareCacheKey(leagueId, season, matchweek);
+  const hit = mwTmCompareCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > 5 * 60 * 1000) {
+    mwTmCompareCache.delete(key);
+    return null;
+  }
+  return hit.result;
+}
+
+function setCachedTmCompare(leagueId, season, matchweek, result) {
+  if (!result) return;
+  mwTmCompareCache.set(mwTmCompareCacheKey(leagueId, season, matchweek), {
+    at: Date.now(),
+    result,
+  });
+  if (mwTmCompareCache.size > 24) {
+    const first = mwTmCompareCache.keys().next().value;
+    mwTmCompareCache.delete(first);
+  }
+}
+
+function beginMwImportBusy(label) {
+  if (mwImportBusy) {
+    toast("An import is already running — wait for it to finish");
+    return false;
+  }
+  mwImportBusy = true;
+  setMwImportButtonsBusy(true, label);
+  return true;
+}
+
+function endMwImportBusy() {
+  mwImportBusy = false;
+  const ready = tmSyncLocalProxyReady() && Boolean(resolveTmCompetitionId(leagueFilter));
+  setMwImportButtonsBusy(false, null, ready);
+}
+
+function setMwImportButtonsBusy(busy, label, ready = true) {
+  const map = [
+    ["btnFetchGameweek", "Import this week"],
+    ["btnVerifyMatchweek", "Verify Matchweek"],
+    ["btnTmMatchdayRefresh", "Compare TM fixtures"],
+    ["btnTmMatchdayImportRange", "Queue MW range"],
+    ["btnCatchUpMatchweeks", "Preview Catch up"],
+  ];
+  for (const [id, idle] of map) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.disabled = busy || !ready;
+    if (!busy) {
+      btn.textContent = idle;
+      continue;
+    }
+    if (label) btn.textContent = label;
+  }
+  const cancelBtn = document.getElementById("btnCatchUpCancelRun");
+  if (cancelBtn) cancelBtn.disabled = !busy;
+}
+
 function tmMatchdaySyncPanelHtml(matchweek) {
   if (typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter)) return "";
   if (
@@ -5919,6 +6987,12 @@ function tmMatchdaySyncPanelHtml(matchweek) {
   const localReady = tmSyncLocalProxyReady();
   const compId = resolveTmCompetitionId(leagueFilter);
   const canCompare = localReady && Boolean(compId);
+  const disabled = canCompare && !mwImportBusy ? "" : " disabled";
+  const disableTitle = canCompare
+    ? ""
+    : localReady
+      ? "No competition mapping for this league"
+      : "Only available via serve.bat on your computer";
   const diff = tmMatchdayVisibleDiff();
   const hasOpen =
     diff && (diff.toAdd.length || diff.toUpdate.length || diff.toRemove.length);
@@ -6019,73 +7093,108 @@ function tmMatchdaySyncPanelHtml(matchweek) {
     (diff?.toUpdate.length ? 1 : 0) +
     (diff?.toRemove.length ? 1 : 0);
 
+  const openAttr = mwImportWorkspaceOpen ? " open" : "";
+
   return `
-    <div class="players-tm-sync matchweek-tm-sync" id="matchweekTmSync">
-      <div class="players-tm-sync__link-row matchweek-tm-sync__controls">
-        <div class="mw-field matchweek-tm-sync__season">
-          <label for="tmMatchdaySeason">Season starts</label>
-          <input id="tmMatchdaySeason" class="mw-input" type="number" min="1900" max="2100" step="1" value="${esc(tmMatchdaySeason)}" />
-        </div>
-        <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmMatchdayRefresh"${canCompare ? "" : " disabled"} title="${canCompare ? "Compare this matchweek with Transfermarkt (fixtures, scores, goals). Open a fixture to Fetch SofaScore XI for lineups." : localReady ? "No competition mapping for this league" : "Only available via serve.bat on your computer"}">Compare with Transfermarkt</button>
-        <button type="button" class="mw-btn-primary players-auto-btn" id="btnFetchGameweek"${canCompare ? "" : " disabled"} title="${canCompare ? "Batch fetch: Transfermarkt fixtures/scores + SofaScore goals and assists. Starting XIs are optional." : localReady ? "No competition mapping for this league" : "Only available via serve.bat on your computer"}">Fetch gameweek</button>
-      </div>
-      <div class="matchweek-tm-import row g-2 align-items-end mt-2">
-        <div class="col-4 col-md-2">
-          <div class="mw-field mb-0">
-            <label for="tmMatchdayImportFrom">From MW</label>
-            <input id="tmMatchdayImportFrom" class="mw-input" type="number" min="1" max="50" step="1" value="${esc(tmMatchdayImportFrom)}" />
+    <details class="players-tm-sync matchweek-tm-sync matchweek-import-workspace" id="matchweekTmSync"${openAttr}>
+      <summary class="matchweek-import-workspace__summary">
+        <span class="matchweek-import-workspace__title">Import workspace</span>
+        <span class="matchweek-import-workspace__sub admin-muted">Transfermarkt · SofaScore · review queue</span>
+      </summary>
+      <div class="matchweek-import-workspace__body">
+        <div class="matchweek-import-matrix" role="group" aria-label="Matchweek import actions">
+          <div class="mw-field matchweek-tm-sync__season matchweek-import-matrix__season">
+            <label for="tmMatchdaySeason">Season starts</label>
+            <input id="tmMatchdaySeason" class="mw-input" type="number" min="1900" max="2100" step="1" value="${esc(tmMatchdaySeason)}" />
           </div>
+
+          <section class="matchweek-import-group">
+            <h4 class="matchweek-import-group__title">This matchweek · review queue</h4>
+            <p class="matchweek-import-group__hint admin-muted">Nothing is saved until you Save Match or Save All Reviewed. Starting XIs are fetched by default (optional results-only skip). A complete XI is not required to save.</p>
+            <div class="matchweek-import-group__actions">
+              <button type="button" class="mw-btn-primary players-auto-btn" id="btnFetchGameweek"${disabled} title="${canCompare ? "TM fixtures/scores + Sofascore goals, assists, kickoff (MYT), XIs → review queue." : disableTitle}">Import this week</button>
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnVerifyMatchweek"${disabled} title="${canCompare ? "Compare saved fixtures for this MW against fresh Sofascore data. Read-only until you apply corrections." : disableTitle}">Verify Matchweek</button>
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmMatchdayRefresh"${disabled} title="${canCompare ? "Compare selected matchweek with Transfermarkt (fixtures, scores, goals). Queue individual adds/syncs for review." : disableTitle}">Compare TM fixtures</button>
+            </div>
+            <ul class="matchweek-import-legend admin-muted">
+              <li><strong>Import this week</strong> — TM fixtures + SS goals/assists/kickoff/XIs</li>
+              <li><strong>Verify Matchweek</strong> — re-check saved data vs fresh sources (no auto-save)</li>
+              <li><strong>Compare TM fixtures</strong> — TM fixtures/schedules/scores (diff only; then Review)</li>
+            </ul>
+            <div id="mwVerifySummaryHost">${mwVerifySummaryHtml()}</div>
+          </section>
+
+          <section class="matchweek-import-group">
+            <h4 class="matchweek-import-group__title">Matchweek range · review queue</h4>
+            <div class="matchweek-import-range row g-2 align-items-end">
+              <div class="col-4 col-md-2">
+                <div class="mw-field mb-0">
+                  <label for="tmMatchdayImportFrom">From MW</label>
+                  <input id="tmMatchdayImportFrom" class="mw-input" type="number" min="1" max="50" step="1" value="${esc(tmMatchdayImportFrom)}" />
+                </div>
+              </div>
+              <div class="col-4 col-md-2">
+                <div class="mw-field mb-0">
+                  <label for="tmMatchdayImportTo">To MW</label>
+                  <input id="tmMatchdayImportTo" class="mw-input" type="number" min="1" max="50" step="1" value="${esc(tmMatchdayImportTo)}" />
+                </div>
+              </div>
+              <div class="col-12 col-md-auto">
+                <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmMatchdayImportRange"${disabled} title="${canCompare ? "Queue TM fixtures + Sofascore goals/assists/XIs for each MW in range. Not saved until Save." : disableTitle}">Queue MW range</button>
+              </div>
+            </div>
+            <p class="matchweek-import-group__hint admin-muted mb-0">Same shared pipeline as Import this week / Catch-up (SS goals + optional XIs).</p>
+          </section>
+
+          <details class="matchweek-import-advanced"${mwCatchUpDryRun ? " open" : ""}>
+            <summary>Advanced · Catch-up (preview then queue)</summary>
+            <p class="matchweek-import-group__hint admin-muted">Preview local fixtures first. Fetch queues TM scores + SS goals/XIs for review — nothing is saved until Save. Prefer <strong>Import this week</strong> for a single MW.</p>
+            <div class="matchweek-import-group__actions">
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnCatchUpMatchweeks"${disabled} title="${canCompare ? "Local dry-run preview for From–To, then optional fetch into the review queue." : disableTitle}">Preview Catch up</button>
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnCatchUpCancelRun" title="Request cancel after the current matchweek finishes">Cancel running Catch-up</button>
+            </div>
+            <div id="mwCatchUpDryRunHost">${mwCatchUpDryRunHtml(mwCatchUpDryRun)}</div>
+          </details>
         </div>
-        <div class="col-4 col-md-2">
-          <div class="mw-field mb-0">
-            <label for="tmMatchdayImportTo">To MW</label>
-            <input id="tmMatchdayImportTo" class="mw-input" type="number" min="1" max="50" step="1" value="${esc(tmMatchdayImportTo)}" />
-          </div>
+
+        <div class="players-tm-sync__head">
+          <span class="players-tm-sync__status" id="matchweekTmSyncStatus">${tmMatchdaySyncStatusHtml(matchweek)}</span>
         </div>
-        <div class="col-12 col-md-auto">
-          <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmMatchdayImportRange"${canCompare ? "" : " disabled"} title="${canCompare ? "Fetch and add fixtures for each matchweek in the range (adds + score sync; does not remove)" : localReady ? "No competition mapping for this league" : "Only available via serve.bat on your computer"}">Import MW range</button>
-        </div>
-        <div class="col-12 col-md">
-          <p class="admin-muted mb-0" style="font-size:12px">Adds missing fixtures and syncs scores/goals for each week. Does not remove local-only matches.</p>
+        ${bulkBar}
+        <div class="players-tm-sync__body${tmMatchdaySyncState || emptyMsg ? "" : " admin-hidden"}">
+          ${
+            hasOpen
+              ? `<div class="players-tm-sync__cols${colCount >= 3 ? " players-tm-sync__cols--3" : ""}">
+            ${
+              diff.toAdd.length
+                ? `<div class="players-tm-sync__col">
+              <h4 class="players-tm-sync__title">On Transfermarkt — add fixtures</h4>
+              <ul class="players-tm-sync__list">${addRows}</ul>
+            </div>`
+                : ""
+            }
+            ${
+              diff.toUpdate.length
+                ? `<div class="players-tm-sync__col">
+              <h4 class="players-tm-sync__title">Matched — sync details</h4>
+              <ul class="players-tm-sync__list">${updateRows}</ul>
+            </div>`
+                : ""
+            }
+            ${
+              diff.toRemove.length
+                ? `<div class="players-tm-sync__col">
+              <h4 class="players-tm-sync__title">Only in Squad Central — remove</h4>
+              <ul class="players-tm-sync__list">${removeRows}</ul>
+            </div>`
+                : ""
+            }
+          </div>`
+              : emptyMsg
+          }
         </div>
       </div>
-      <div class="players-tm-sync__head">
-        <span class="players-tm-sync__status" id="matchweekTmSyncStatus">${tmMatchdaySyncStatusHtml(matchweek)}</span>
-      </div>
-      ${bulkBar}
-      <div class="players-tm-sync__body${tmMatchdaySyncState || emptyMsg ? "" : " admin-hidden"}">
-        ${
-          hasOpen
-            ? `<div class="players-tm-sync__cols${colCount >= 3 ? " players-tm-sync__cols--3" : ""}">
-          ${
-            diff.toAdd.length
-              ? `<div class="players-tm-sync__col">
-            <h4 class="players-tm-sync__title">On Transfermarkt — add fixtures</h4>
-            <ul class="players-tm-sync__list">${addRows}</ul>
-          </div>`
-              : ""
-          }
-          ${
-            diff.toUpdate.length
-              ? `<div class="players-tm-sync__col">
-            <h4 class="players-tm-sync__title">Matched — sync details</h4>
-            <ul class="players-tm-sync__list">${updateRows}</ul>
-          </div>`
-              : ""
-          }
-          ${
-            diff.toRemove.length
-              ? `<div class="players-tm-sync__col">
-            <h4 class="players-tm-sync__title">Only in Squad Central — remove</h4>
-            <ul class="players-tm-sync__list">${removeRows}</ul>
-          </div>`
-              : ""
-          }
-        </div>`
-            : emptyMsg
-        }
-      </div>
-    </div>`;
+    </details>`;
 }
 
 function leagueMatchweekCeiling(leagueId) {
@@ -6189,24 +7298,30 @@ function matchweekStats(matches) {
 
 function matchweekStatChipsHtml(stats, isWc) {
   const fixtureLabel = isWc ? "Matches" : "Fixtures";
+  const verifiedN = typeof stats.verified === "number" ? stats.verified : null;
   const pct =
     stats.completionPct == null
       ? ""
-      : `<span class="matchweek-stat-chip matchweek-stat-chip--complete" title="Finished fixtures with no attention flags ÷ total fixtures"><span class="matchweek-stat-chip__label">Complete</span><span class="matchweek-stat-chip__val">${stats.completionPct}%</span></span>`;
+      : `<span class="matchweek-stat-chip matchweek-stat-chip--complete" title="Data ready % = finished fixtures (FT/AET/PEN/AWD) with no attention flags ÷ all fixtures in this list. Not the same as Verified (manual checkbox). Upcoming fixtures without scores are not errors."><span class="matchweek-stat-chip__label">Data ready</span><span class="matchweek-stat-chip__val">${stats.completionPct}%</span></span>`;
   const attentionClass =
     stats.needsAttention > 0
       ? " matchweek-stat-chip--attention is-hot"
       : " matchweek-stat-chip--attention";
-  return `<div class="matchweek-stat-row" aria-label="Gameweek summary">
-    <span class="matchweek-stat-chip matchweek-stat-chip--fixtures"><span class="matchweek-stat-chip__label">${fixtureLabel}</span><span class="matchweek-stat-chip__val">${stats.fixtures}</span></span>
-    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--ft" data-mw-status-filter="ft" title="Completed (FT/AET/PEN)"><span class="matchweek-stat-chip__label">Completed</span><span class="matchweek-stat-chip__val">${stats.completed ?? 0}</span></button>
-    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--ns" data-mw-status-filter="ns" title="Upcoming (NS)"><span class="matchweek-stat-chip__label">Upcoming</span><span class="matchweek-stat-chip__val">${stats.upcoming ?? 0}</span></button>
+  const verifiedChip =
+    verifiedN == null
+      ? ""
+      : `<span class="matchweek-stat-chip matchweek-stat-chip--verified" title="Fixtures you marked Verified in the editor (manual review). Finished match status alone does not mean verified."><span class="matchweek-stat-chip__label">Verified</span><span class="matchweek-stat-chip__val">${verifiedN}</span></span>`;
+  return `<div class="matchweek-stat-row" id="mwDashboardStats" aria-label="Gameweek summary">
+    <span class="matchweek-stat-chip matchweek-stat-chip--fixtures" title="Fixtures in the current list (respects club filter)"><span class="matchweek-stat-chip__label">${fixtureLabel}</span><span class="matchweek-stat-chip__val">${stats.fixtures}</span></span>
+    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--ft" data-mw-status-filter="ft" title="Match status finished (FT / AET / PEN / AWD). Not the same as Data ready or Verified."><span class="matchweek-stat-chip__label">Finished</span><span class="matchweek-stat-chip__val">${stats.completed ?? 0}</span></button>
+    <button type="button" class="matchweek-stat-chip matchweek-stat-chip--ns" data-mw-status-filter="ns" title="Upcoming (NS) — scores and goals are not required yet"><span class="matchweek-stat-chip__label">Upcoming</span><span class="matchweek-stat-chip__val">${stats.upcoming ?? 0}</span></button>
     <button type="button" class="matchweek-stat-chip matchweek-stat-chip--live" data-mw-status-filter="live" title="Live / HT"><span class="matchweek-stat-chip__label">Live</span><span class="matchweek-stat-chip__val">${stats.live ?? 0}</span></button>
     <button type="button" class="matchweek-stat-chip matchweek-stat-chip--postp" data-mw-status-filter="postp" title="Postponed"><span class="matchweek-stat-chip__label">Postponed</span><span class="matchweek-stat-chip__val">${stats.postponed ?? 0}</span></button>
-    <button type="button" class="matchweek-stat-chip${attentionClass}" data-mw-status-filter="attention" title="Missing score, score≠events, or incomplete scorers. Assists are optional."><span class="matchweek-stat-chip__label">Needs attention</span><span class="matchweek-stat-chip__val">${stats.needsAttention ?? 0}</span></button>
+    <button type="button" class="matchweek-stat-chip${attentionClass}" data-mw-status-filter="attention" title="Missing score on a finished match, score≠goal events, or incomplete scorers. Assists are optional and never mark a fixture incomplete."><span class="matchweek-stat-chip__label">Needs attention</span><span class="matchweek-stat-chip__val">${stats.needsAttention ?? 0}</span></button>
     ${pct}
+    ${verifiedChip}
     <span class="matchweek-stat-chip matchweek-stat-chip--goals"><span class="matchweek-stat-chip__label">Goals</span><span class="matchweek-stat-chip__val">${stats.goals}</span></span>
-    <span class="matchweek-stat-chip matchweek-stat-chip--lineups" title="Optional — Starting XI is not required"><span class="matchweek-stat-chip__label">Lineups</span><span class="matchweek-stat-chip__val">${stats.withLineups}</span></span>
+    <span class="matchweek-stat-chip matchweek-stat-chip--lineups" title="Optional — Starting XI is not required for results"><span class="matchweek-stat-chip__label">Lineups</span><span class="matchweek-stat-chip__val">${stats.withLineups}</span></span>
   </div>`;
 }
 
@@ -6291,7 +7406,7 @@ function panelLeague() {
           ? `${clubList.length} ${esc(clubName)} match${clubList.length === 1 ? "" : "es"} · all gameweeks · ${verifiedN} verified`
           : `${clubList.length} match${clubList.length === 1 ? "" : "es"} in this gameweek · ${verifiedN} verified · drag a card to reorder`;
   const leagueName = leagues().find((l) => l.id === leagueFilter)?.name ?? leagueFilter;
-  const stats = matchweekStats(clubList);
+  const stats = { ...matchweekStats(clubList), verified: verifiedN };
   const mwBadge = isWc ? "" : `<span class="matchweek-broadcast__badge">MW ${mw}</span>`;
   const editorOpen = isMwEditorOpen();
   const editorSrc = editorOpen ? src : null;
@@ -6301,10 +7416,11 @@ function panelLeague() {
   const editorAt = state().teams.find((t) => t.id === editorAwayId);
   const editorPreviewH = editorSrc?.score?.[0] ?? 0;
   const editorPreviewA = editorSrc?.score?.[1] ?? 0;
+  const importPanel = tmMatchdaySyncPanelHtml(mw);
 
   return `
     <div class="mw-page matchweek-page">
-      <header class="mw-hero mw-hero--stadium">
+      <header class="mw-hero mw-hero--stadium matchweek-hero--compact">
         <div class="mw-hero__atmosphere" aria-hidden="true">
           <div class="mw-hero__glow"></div>
           <div class="mw-hero__pitch"></div>
@@ -6314,8 +7430,9 @@ function panelLeague() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Match center</p>
             <h2 class="mw-heading">Matchweek</h2>
-            <p class="mw-lead">${isWc ? "Set the tournament header and every fixture — scores, goals, and assists. Starting XI is optional; player positions are managed on the Players tab." : "Set the public gameweek title, dates, and every fixture — scores, goals, and assists. Starting XI is optional; player positions are managed on the Players tab."}</p>
+            <p class="mw-lead">${isWc ? "Scores, goals, and assists first. Starting XI is optional; positions live on Players." : "Scores, goals, and assists first. Starting XI is optional; positions live on Players."}</p>
             ${matchweekStatChipsHtml(stats, isWc)}
+            <p class="matchweek-stat-legend admin-muted">Finished = match status · Data ready = finished with no attention flags · Verified = manual checkbox · Assists optional</p>
           </div>
           <aside class="mw-hero__aside">
             <div class="matchweek-broadcast">
@@ -6334,7 +7451,7 @@ function panelLeague() {
         <div class="mw-card-head mw-card-head--icon">
           <div class="mw-card-head__icon mw-card-head__icon--matchweek" aria-hidden="true"></div>
           <div>
-            <h3>${isWc ? "Tournament header" : "Gameweek settings"}</h3>
+            <h3>${isWc ? "Tournament header" : "League &amp; matchweek"}</h3>
             <p>${settingsHint}</p>
           </div>
         </div>
@@ -6362,10 +7479,30 @@ function panelLeague() {
         <div class="matchweek-settings-footer">
           <button type="button" class="mw-btn-primary matchweek-save-meta-btn" id="btnSaveMeta">${isWc ? "Save tournament header" : "Save matchweek header"}</button>
         </div>
-        ${tmMatchdaySyncPanelHtml(mw)}
       </section>
 
-      <section class="mw-card mw-card--striped matchweek-fixtures-card">
+      <div class="matchweek-primary-toolbar" role="toolbar" aria-label="Matchweek primary actions">
+        <button type="button" class="mw-btn-primary mw-btn-primary--sm matchweek-add-fixture-btn${mwFixturesView === "lineups" || mwFixturesView === "workspace" ? " admin-hidden" : ""}" id="btnNewMwMatch">+ Add fixture</button>
+        ${
+          importPanel
+            ? `<button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnToggleMwImport" title="Open or close the import workspace">${mwImportWorkspaceOpen ? "Hide import" : "Import data"}</button>`
+            : ""
+        }
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnFocusMwReview" title="Jump to review queue"${mwReviewQueueForLeague().length ? "" : " disabled"}>Review queue${mwReviewQueueForLeague().length ? ` (${mwReviewQueueForLeague().length})` : ""}</button>
+        <div class="matchweek-primary-toolbar__spacer"></div>
+        ${matchweekFixturesViewToggleHtml()}
+      </div>
+
+      ${
+        importPanel
+          ? `<section class="mw-card mw-card--striped matchweek-import-card" id="mwImportCard">
+        <div class="mw-card__stripe" aria-hidden="true"></div>
+        ${importPanel}
+      </section>`
+          : ""
+      }
+
+      <section class="mw-card mw-card--striped matchweek-fixtures-card" id="mwFixturesCard">
         <div class="mw-card__stripe mw-card__stripe--form" aria-hidden="true"></div>
         <div class="mw-card-head mw-card-head--icon matchweek-fixtures-head">
           <div class="mw-card-head__icon mw-card-head__icon--fixtures" aria-hidden="true"></div>
@@ -6373,13 +7510,9 @@ function panelLeague() {
             <h3>${fixturesTitle}</h3>
             <p>${fixturesHint}</p>
           </div>
-          <div class="matchweek-fixtures-head__actions">
-            ${matchweekFixturesViewToggleHtml()}
-            <button type="button" class="mw-btn-primary mw-btn-primary--sm matchweek-add-fixture-btn${mwFixturesView === "lineups" || mwFixturesView === "workspace" ? " admin-hidden" : ""}" id="btnNewMwMatch">+ Add fixture</button>
-          </div>
         </div>
-        ${mwReviewQueueHtml()}
-        ${renderFixtureCards(list)}
+        <div id="mwReviewQueueMount">${mwReviewQueueHtml()}</div>
+        <div id="mwFixtureListMount">${renderFixtureCards(list)}</div>
       </section>
 
       ${
@@ -6444,27 +7577,31 @@ function panelLeague() {
           ${renderGoalEventsEditor(editorSrc?.goalEvents, editorHomeId, editorAwayId, editorSrc?.lineups)}
         </div>
 
-        <div class="mw-editor-section">
-          <h4 class="mw-section-label"><span class="mw-section-icon">③</span> Sources</h4>
-          <p class="mw-section-hint">Optional ids for enrichment. Goals and assists can be fetched without a starting XI. Player positions are recorded on the <strong>Players</strong> tab.</p>
+        <div class="mw-editor-section mw-ss-source-panel">
+          <h4 class="mw-section-label"><span class="mw-section-icon">③</span> Sofascore source</h4>
+          <p class="mw-section-hint">Paste a numeric event id or Sofascore match URL. Custom non-numeric match codes are not event ids. Fetched data stages into this editor — nothing persists until <strong>Save Match</strong>. Transfermarkt remains an explicit backup for goals.</p>
           <div class="mw-tm-lineup-bar row g-2 align-items-end mb-2">
             <div class="col-12 col-md-6 col-xl-5">
               <div class="mw-field mb-0">
-                <label for="matchSsId">SofaScore match id / URL</label>
-                <input id="matchSsId" class="mw-input admin-url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(editorSrc?.sofaScoreEventId ?? "")}" placeholder="12436888 or sofascore.com/event/…" />
+                <label for="matchSsId">SofaScore event id / URL</label>
+                <input id="matchSsId" class="mw-input admin-url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(editorSrc?.sofaScoreEventId ?? "")}" placeholder="12436888 or sofascore.com/…/#id:…" />
               </div>
             </div>
             <div class="col-12 col-md-6 col-xl-7 d-flex flex-wrap gap-2 align-items-center">
-              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnSsFetchBothLineups" title="Optional: fetch home + away starting XIs from SofaScore">Fetch both XIs from SofaScore</button>
+              <button type="button" class="mw-btn-primary players-auto-btn" id="btnSsFetchAll" title="Fetch fixture kickoff, goals/assists, and lineups from Sofascore into the editor draft">Fetch All Available</button>
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnSsFetchGoalsAssists" title="Fetch Sofascore incidents (goals &amp; assists) into the editor draft">Fetch Goals &amp; Assists</button>
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnSsFetchBothLineups" title="Fetch home + away starting XIs from SofaScore">Fetch Lineups</button>
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnSsRefindMatch" title="Ignore the current SofaScore id and search again from home/away + matchweek">Find SS match again</button>
             </div>
+            <div class="col-12"><div id="mwSsFetchStatus" class="admin-muted small">${esc(editorSrc?.fetchComponents ? `Last components: ${JSON.stringify(editorSrc.fetchComponents)}` : "")}</div></div>
             <div class="col-12 col-md-6 col-xl-5">
               <div class="mw-field mb-0">
-                <label for="matchTmId">Transfermarkt match id / URL</label>
+                <label for="matchTmId">Transfermarkt match id / URL (backup)</label>
                 <input id="matchTmId" class="mw-input admin-url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(editorSrc?.tmMatchId ?? "")}" placeholder="4373458 or …/spielbericht/4373458" />
               </div>
             </div>
             <div class="col-12 col-md-6 col-xl-7 d-flex flex-wrap gap-2 align-items-center">
-              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmFetchGoalsAssists" title="Fetch goals and assists from Transfermarkt match sheet">Fetch goals &amp; assists</button>
+              <button type="button" class="mw-btn-ghost players-auto-btn" id="btnTmFetchGoalsAssists" title="Transfermarkt spielbericht backup for scorers/assists — not Sofascore verification.">TM goals &amp; assists (backup)</button>
             </div>
           </div>
         </div>
@@ -6472,7 +7609,6 @@ function panelLeague() {
         <details class="mw-editor-section mw-lineups-optional"${localHasNamedLineup(editorSrc) ? " open" : ""}>
           <summary class="mw-section-label mw-lineups-optional__summary"><span class="mw-section-icon">④</span> Optional lineups &amp; formation</summary>
           <p class="mw-section-hint">Not required to save results. Use for historical XI enrichment only. Named XIs still seed match positions (Phase 1 protects manual rows). Positions for Squad Depth are managed on the <strong>Players</strong> tab.</p>
-          ${formationVerificationPanelHtml(editorSrc, editorHt?.name, editorAt?.name)}
           <div class="mw-lineup-pitch-previews pitch-grid" aria-label="Lineup pitch previews">
             <div id="mwPitchPreviewHome">${mwLineupPitchPreviewHtml("home", editorHomeId, editorSrc?.formation?.[0], editorSrc?.lineups?.home, { interactive: true })}</div>
             <div id="mwPitchPreviewAway">${mwLineupPitchPreviewHtml("away", editorAwayId, editorSrc?.formation?.[1], editorSrc?.lineups?.away, { interactive: true })}</div>
@@ -6481,6 +7617,10 @@ function panelLeague() {
             <div class="col-12 col-xl-6">${renderLineupEditor("home", editorHomeId, editorSrc?.lineups?.home, { currentMw: mw, excludeMatchId: matchEditId, formation: editorSrc?.formation?.[0] })}</div>
             <div class="col-12 col-xl-6">${renderLineupEditor("away", editorAwayId, editorSrc?.lineups?.away, { currentMw: mw, excludeMatchId: matchEditId, formation: editorSrc?.formation?.[1] })}</div>
           </div>
+          <details class="mw-formation-verify-wrap">
+            <summary>Formation verification (optional)</summary>
+            ${formationVerificationPanelHtml(editorSrc, editorHt?.name, editorAt?.name)}
+          </details>
         </details>
 
         <div class="mw-entry-review">
@@ -6488,13 +7628,16 @@ function panelLeague() {
             <input id="matchEntryDone" type="checkbox"${normalizeEntryReview(editorSrc?.entryReview).status === "done" ? " checked" : ""} />
             <span>Mark fixture verified</span>
           </label>
+          <p class="mw-entry-review__hint admin-muted mb-0">Verified is a manual admin checkbox — finished match status and Data ready % do not set this.</p>
           <input id="matchEntryNote" class="mw-input" type="text" maxlength="160" value="${esc(normalizeEntryReview(editorSrc?.entryReview).note)}" placeholder="Remark (optional) — e.g. XI + goals checked" />
         </div>
-        <div class="mw-editor-footer matchweek-editor-footer">
+        ${mwFixtureNavHtml()}
+        <div class="mw-editor-footer matchweek-editor-footer matchweek-editor-footer--sticky">
           <button type="button" class="mw-btn-ghost" id="btnMarkMwReviewed"${currentMwReviewItem() ? "" : " disabled"}>Mark reviewed</button>
+          <button type="button" class="mw-btn-ghost" id="btnSkipMwReviewItem"${currentMwReviewItem() ? "" : " disabled"} title="Discard this fetched row without saving">Skip</button>
           <button type="button" class="mw-btn-primary matchweek-save-fixture-btn" id="btnSaveMwMatch">Save Match</button>
-          <button type="button" class="mw-btn-ghost" id="btnSaveAllReviewedMwEditor"${mwReviewQueueForLeague().some((r) => r.reviewed) ? "" : " disabled"}>Save All Reviewed</button>
-          <button type="button" class="mw-btn-ghost matchweek-cancel-fixture-btn" id="btnCancelMwMatch">Cancel</button>
+          <button type="button" class="mw-btn-ghost" id="btnSaveMwMatchNext" title="Save this fixture, then open the next visible fixture">Save &amp; Next</button>
+          <button type="button" class="mw-btn-ghost matchweek-cancel-fixture-btn" id="btnCancelMwMatch">Return to list</button>
         </div>
       </section>`
           : `<section class="mw-card mw-card--striped mw-editor matchweek-editor matchweek-editor--collapsed" id="mwMatchEditor" aria-label="Fixture editor">
@@ -6814,7 +7957,7 @@ function panelStadiums() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Venues</p>
             <h2 class="mw-heading">Stadiums</h2>
-            <p class="mw-lead">Linked club grounds only. Matchweek picks from this list — set home stadiums on the Teams tab.</p>
+            <p class="mw-lead">Linked club grounds only. Set home stadiums on the Teams tab.</p>
             ${stadiumsStatChipsHtml(stats)}
           </div>
           <aside class="mw-hero__aside">
@@ -6959,7 +8102,7 @@ function panelTeams() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Squad setup</p>
             <h2 class="mw-heading">Teams</h2>
-            <p class="mw-lead">Manage clubs for each league — formation, coach, and branding used across matchweek and squads.</p>
+            <p class="mw-lead">Manage clubs for each league — formation, coach, and branding used across squads.</p>
             ${teamsStatChipsHtml(stats)}
           </div>
           <aside class="mw-hero__aside">
@@ -7372,7 +8515,7 @@ function renderSquadDepthPosPreviewPanel() {
     .filter((a) => a.kind === "gk")
     .map((a) => {
       const src =
-        a.source === "history" ? "Position history" : a.source === "profile" ? "Player Info fallback" : "—";
+        a.source === "counts" ? "Manual position count" : a.source === "primary" ? "Primary position" : a.source === "secondary" ? "Secondary position" : a.source === "band" ? "Position band" : a.source === "manual" ? "Manual pick" : "—";
       const name = a.playerName || (a.empty ? "— empty —" : a.playerId);
       const freq = a.countsSummary || (a.empty ? "" : "—");
       const keep = a.keptManual ? `<span class="sd-pos-preview__badge sd-pos-preview__badge--keep">kept</span>` : "";
@@ -7391,7 +8534,7 @@ function renderSquadDepthPosPreviewPanel() {
     .filter((a) => a.kind === "slot")
     .map((a) => {
       const src =
-        a.source === "history" ? "Position history" : a.source === "profile" ? "Player Info fallback" : "—";
+        a.source === "counts" ? "Manual position count" : a.source === "primary" ? "Primary position" : a.source === "secondary" ? "Secondary position" : a.source === "band" ? "Position band" : a.source === "manual" ? "Manual pick" : "—";
       const name = a.playerName || (a.empty ? "— empty —" : a.playerId);
       const freq = a.countsSummary || (a.empty ? "" : "—");
       const keep = a.keptManual ? `<span class="sd-pos-preview__badge sd-pos-preview__badge--keep">kept</span>` : "";
@@ -7411,7 +8554,7 @@ function renderSquadDepthPosPreviewPanel() {
   host.innerHTML = `
     <div class="sd-pos-preview__card">
       <div class="sd-pos-preview__head">
-        <h4 class="sd-pos-preview__title">Position history preview · ${esc(teamName)}</h4>
+        <h4 class="sd-pos-preview__title">Current position preview · ${esc(teamName)}</h4>
         <p class="admin-muted mb-0">Formation <strong>${esc(formation)}</strong> · ${filled} proposed · not saved yet</p>
       </div>
       ${staleWarn}
@@ -7445,7 +8588,7 @@ function renderSquadDepthPosPreviewPanel() {
   );
   $("#btnSdPosPreviewCancel")?.addEventListener("click", () => {
     closeSquadDepthPosPreview();
-    toast("Position history preview discarded");
+    toast("Current position preview discarded");
   });
 }
 
@@ -7459,9 +8602,8 @@ function openSquadDepthPosPreview(mode = "all") {
     return;
   }
   const current = readSquadDepthFromDom();
-  const countsByPlayer = buildSquadDepthCountsByPlayer(team.id, roster);
-  const proposal = SquadDepth.proposeDepthFromPositionHistory(current, roster, countsByPlayer, {
-    mode,
+  const proposal = SquadDepth.proposeDepthFromCurrentPositions(current, roster, {
+    mode: mode === "all" ? "empty" : mode,
     returnMeta: true,
   });
   squadDepthPosPreview = {
@@ -7470,7 +8612,6 @@ function openSquadDepthPosPreview(mode = "all") {
     formation: current.formation,
     mode,
     proposal,
-    countsByPlayer,
   };
   renderSquadDepthPosPreviewPanel();
 }
@@ -7874,7 +9015,7 @@ function panelSquadDepth() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Squad setup</p>
             <h2 class="mw-heading">Squad depth</h2>
-            <p class="mw-lead">Set the formation and pick players for the public depth chart — up to <strong>3 goalkeepers</strong> and <strong>10 positions × 2</strong>. Prefer <strong>Build from Position History</strong> from Players-tab match positions, or Auto-fill / Seed from XI.</p>
+            <p class="mw-lead">Set the formation and pick players for the public depth chart — up to <strong>3 goalkeepers</strong> and <strong>10 positions × 2</strong>. Manual picks stay in place. Empty slots can be suggested from current positions only.</p>
             <div id="sdStatChips">${team && roster.length ? squadDepthStatChipsHtml(stats) : ""}</div>
           </div>
           <aside class="mw-hero__aside">
@@ -7932,16 +9073,8 @@ function panelSquadDepth() {
             ? `
           <p class="sd-status ${meta.statusClass}" id="sdStatus" aria-live="polite">${esc(meta.statusText)}</p>
           <div class="sd-toolbar">
-            <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdFromPositions" title="Propose depth from Players-tab played positions. Preview first — does not auto-save or change profiles.">Build from Position History</button>
+            <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdFromPositions" title="Propose empty-slot fills from current player positions. Preview first — does not auto-save or overwrite manual picks.">Propose from current positions</button>
             <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdAutoFill" title="Place squad by position/role">Auto-fill by role</button>
-            <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdSeedLineup" title="${esc(seedHint)}">Seed from last XI</button>
-            <button type="button" class="mw-btn-ghost sd-tool-btn" id="btnSdSeedTm" title="${
-              tmSeedMatch && tmSyncLocalProxyReady()
-                ? `Fetch TM XI from match ${esc(String(tmSeedMatch.tmMatchId))} then seed`
-                : tmSyncLocalProxyReady()
-                  ? "Needs a fixture with a Transfermarkt match id"
-                  : "Only available via serve.bat on your computer"
-            }"${tmSeedMatch && tmSyncLocalProxyReady() ? "" : " disabled"}>Seed from TM XI</button>
             <span class="sd-toolbar__hint admin-muted">${esc(seedHint)}</span>
           </div>
           <div id="sdPosHistoryPreview" class="sd-pos-preview" hidden></div>
@@ -7987,7 +9120,7 @@ function nationalDutyRowKey(entry, index) {
   return String(entry?.playerId ?? "").trim() || `nd-row-${index}`;
 }
 
-function nationalDutyStats(entries, roster) {
+function nationalDutyStats(entries, roster, { clubsAffected } = {}) {
   const countries = new Set(entries.map((e) => String(e.country ?? "").trim()).filter(Boolean));
   const withUntil = entries.filter((e) => String(e.until ?? "").trim()).length;
   return {
@@ -7995,6 +9128,7 @@ function nationalDutyStats(entries, roster) {
     countries: countries.size,
     withUntil,
     squad: roster.length,
+    clubsAffected: Number(clubsAffected) || 0,
   };
 }
 
@@ -8002,9 +9136,61 @@ function nationalDutyStatChipsHtml(stats) {
   return `<div class="nationalduty-stat-row" aria-label="National duty summary">
     <span class="nationalduty-stat-chip nationalduty-stat-chip--duty"><span class="nationalduty-stat-chip__label">On duty</span><span class="nationalduty-stat-chip__val">${stats.onDuty}</span></span>
     <span class="nationalduty-stat-chip nationalduty-stat-chip--countries"><span class="nationalduty-stat-chip__label">Countries</span><span class="nationalduty-stat-chip__val">${stats.countries}</span></span>
+    ${
+      stats.clubsAffected
+        ? `<span class="nationalduty-stat-chip nationalduty-stat-chip--clubs"><span class="nationalduty-stat-chip__label">Clubs affected</span><span class="nationalduty-stat-chip__val">${stats.clubsAffected}</span></span>`
+        : ""
+    }
     <span class="nationalduty-stat-chip nationalduty-stat-chip--until"><span class="nationalduty-stat-chip__label">With return date</span><span class="nationalduty-stat-chip__val">${stats.withUntil}</span></span>
     <span class="nationalduty-stat-chip nationalduty-stat-chip--squad"><span class="nationalduty-stat-chip__label">Squad</span><span class="nationalduty-stat-chip__val">${stats.squad}</span></span>
   </div>`;
+}
+
+function nationalDutyLeagueClubsAffected(leagueId) {
+  let clubs = 0;
+  for (const team of teamsForLeague(leagueId)) {
+    const entries =
+      typeof NationalDuty !== "undefined"
+        ? NationalDuty.normalizeNationalDuty(team.nationalDuty)
+        : team.nationalDuty || [];
+    if (entries.length) clubs += 1;
+  }
+  return clubs;
+}
+
+function applyNationalDutyListFilters() {
+  const list = $("#ndList");
+  if (!list) return;
+  const q = String(nationalDutySearch || "").trim().toLowerCase();
+  const country = String(nationalDutyCountryFilter || "").trim().toLowerCase();
+  let visible = 0;
+  for (const row of list.querySelectorAll(".nd-sort-row, .nd-row")) {
+    const playerSel = row.querySelector(".nd-player");
+    const countryInput = row.querySelector(".nd-country");
+    const playerName =
+      playerSel?.selectedOptions?.[0]?.textContent ||
+      playerSel?.value ||
+      "";
+    const countryVal = countryInput?.value || "";
+    const hay = `${playerName} ${countryVal}`.toLowerCase();
+    let show = true;
+    if (q && !hay.includes(q)) show = false;
+    if (show && country && !countryVal.toLowerCase().includes(country)) show = false;
+    row.classList.toggle("admin-hidden", !show);
+    if (show) visible += 1;
+  }
+  const countEl = $("#ndFilterCount");
+  if (countEl) countEl.textContent = `${visible} shown`;
+  const empty = $("#ndFilterEmpty");
+  if (empty) empty.classList.toggle("admin-hidden", visible > 0);
+  const chips = $("#ndActiveFilters");
+  if (chips) {
+    const parts = [];
+    if (q) parts.push(`Search: ${nationalDutySearch}`);
+    if (nationalDutyCountryFilter) parts.push(`Country: ${nationalDutyCountryFilter}`);
+    chips.textContent = parts.length ? parts.join(" · ") : "";
+    chips.classList.toggle("admin-hidden", !parts.length);
+  }
 }
 
 function nationalDutyEmptyListHtml() {
@@ -8146,7 +9332,7 @@ function nationalDutyBulkBarHtml(roster) {
             ${natOpts || `<option value="">No nationalities on squad</option>`}
           </select>
         </div>
-        <p class="mw-field-note admin-muted">Hold Ctrl/Cmd to pick several. Adds roster players not already on duty.</p>
+        <p class="mw-field-note admin-muted">Hold Ctrl/Cmd to pick several. Stages roster players not already on duty — review the list, then Save. Never auto-confirms call-ups.</p>
       </div>
       <div class="nationalduty-bulk-bar__actions">
         <button type="button" class="mw-btn-ghost" id="btnNdAddByNat"${natOpts ? "" : " disabled"}>Add selected</button>
@@ -8707,7 +9893,7 @@ function panelNationalDutyCountry() {
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">International windows</p>
             <h2 class="mw-heading">National duty</h2>
-            <p class="mw-lead">Everyone you already saved on each club, grouped by region and country, then by position. Club and league stay on each row.</p>
+            <p class="mw-lead">Players recorded as away with their national teams — grouped by country. This is a call-up board, not an international appearances tracker.</p>
             ${nationalDutyViewSwitchHtml()}
           </div>
           <aside class="mw-hero__aside">
@@ -8725,7 +9911,7 @@ function panelNationalDutyCountry() {
           <div class="mw-card-head__icon mw-card-head__icon--duty" aria-hidden="true"></div>
           <div>
             <h3>By country</h3>
-            <p>GK, defence, midfield, then attack. Search narrows the country cards.</p>
+            <p>Group by country (and position within each country). Search narrows country cards. Switch to By club to edit records.</p>
           </div>
         </div>
         <div class="nationalduty-filter-bar">
@@ -8776,8 +9962,18 @@ function panelNationalDuty() {
         })
       : entriesRaw;
   const count = entries.length;
-  const stats = nationalDutyStats(entries, roster);
+  const clubsAffected = nationalDutyLeagueClubsAffected(leagueFilter);
+  const stats = nationalDutyStats(entries, roster, { clubsAffected });
   const windowStatus = nationalDutyWindowStatus(meta);
+  const countryFilterOpts = [
+    `<option value=""${nationalDutyCountryFilter ? "" : " selected"}>All countries</option>`,
+    ...[...new Set(entries.map((e) => String(e.country || "").trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b))
+      .map(
+        (c) =>
+          `<option value="${esc(c)}"${nationalDutyCountryFilter === c ? " selected" : ""}>${esc(c)}</option>`,
+      ),
+  ].join("");
 
   if (isWorldCup) {
     return `
@@ -8852,9 +10048,9 @@ function panelNationalDuty() {
         </div>
         <div class="mw-hero__grid">
           <div class="mw-hero__copy">
-            <p class="mw-eyebrow mw-eyebrow--live">International windows</p>
-            <h2 class="mw-heading">National duty</h2>
-            <p class="mw-lead">List squad players away with their national team. The live window is shared by every club. Duty shows on Live Squads only while that window is <strong>Active now</strong>${
+            <p class="mw-eyebrow mw-eyebrow--live">Away with national teams</p>
+            <h2 class="mw-heading">National Duty</h2>
+            <p class="mw-lead">Record club players currently away on international duty — <strong>not</strong> caps, appearances, or match stats. The live window is shared by every club. Duty shows on Live Squads only while that window is <strong>Active now</strong>${
               windowStatus.key === "active" ? "" : ` (currently <strong>${esc(windowStatus.label)}</strong>)`
             }.</p>
             ${nationalDutyViewSwitchHtml()}
@@ -8881,20 +10077,41 @@ function panelNationalDuty() {
           <div class="mw-card-head__icon mw-card-head__icon--duty" aria-hidden="true"></div>
           <div>
             <h3>Duty list${team ? ` · ${esc(team.name)}` : ""}</h3>
-            <p>Pick players from the club squad or bulk-add by nationality. Players are listed by country, A to Z. Country defaults from the player profile when you select them.</p>
+            <p>Pick players from the club squad or bulk-add by nationality. Nationality filters candidates only — it never auto-confirms a call-up. Saving is explicit.</p>
           </div>
         </div>
         <div class="nationalduty-filter-bar">
           <div class="row g-2 g-md-3">
-            <div class="col-12 col-md-6 col-lg-4">
+            <div class="col-12 col-md-6 col-lg-3">
               ${leagueSelect("leagueFilter", leagueFilter, "mw-field mw-field--league mb-0")}
             </div>
-            <div class="col-12 col-md-6 col-lg-4">
+            <div class="col-12 col-md-6 col-lg-3">
               <div class="mw-field mb-0">
                 <label for="ndTeam">Club</label>
                 <div class="mw-select-wrap">
                   <select id="ndTeam" class="mw-select"${teams.length ? "" : " disabled"}>${teamOpts}</select>
                 </div>
+              </div>
+            </div>
+            <div class="col-12 col-md-6 col-lg-3">
+              <div class="mw-field mb-0">
+                <label for="ndListSearch">Search</label>
+                <input id="ndListSearch" class="mw-input" type="search" value="${esc(nationalDutySearch)}" placeholder="Player or country" autocomplete="off" />
+              </div>
+            </div>
+            <div class="col-12 col-md-6 col-lg-3">
+              <div class="mw-field mb-0">
+                <label for="ndCountryFilter">Country filter</label>
+                <div class="mw-select-wrap">
+                  <select id="ndCountryFilter" class="mw-select">${countryFilterOpts}</select>
+                </div>
+              </div>
+            </div>
+            <div class="col-12">
+              <div class="nationalduty-filter-actions">
+                <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnNdResetFilters">Reset filters</button>
+                <span class="admin-muted" id="ndFilterCount"></span>
+                <span class="nationalduty-active-filters admin-hidden" id="ndActiveFilters"></span>
               </div>
             </div>
           </div>
@@ -8906,8 +10123,10 @@ function panelNationalDuty() {
         ${nationalDutyBulkBarHtml(roster)}
         <div class="nd-list-wrap admin-table-wrap admin-table-wrap--sort">
           <div class="nd-list" id="ndList">${listBody}</div>
+          <p class="nationalduty-filter-empty admin-hidden" id="ndFilterEmpty">No duty rows match the current filters.</p>
         </div>
-        <div class="nationalduty-form-footer">
+        <div class="nationalduty-form-footer nationalduty-form-footer--sticky">
+          <span class="nationalduty-unsaved admin-hidden" id="ndUnsaved" role="status">Unsaved changes</span>
           <button type="button" class="mw-btn-ghost nationalduty-add-btn" id="btnNdAdd">Add player</button>
           <button type="button" class="mw-btn-primary nationalduty-save-btn" id="btnSaveNationalDuty">Save for ${esc(team.name)}</button>
         </div>`
@@ -9544,6 +10763,43 @@ function teamInstagramGapBadgeHtml(teamId, { compact = false } = {}) {
   return `<span class="team-ig-gap team-ig-gap--ok" title="Every player has an Instagram link">IG complete</span>`;
 }
 
+function playerJerseyPickOptions(teamId, selectedId) {
+  const roster = teamId ? [...playersForTeam(teamId)] : [];
+  roster.sort((a, b) => {
+    const an = hasJerseyNumber(a.number) ? Math.trunc(Number(a.number)) : 999;
+    const bn = hasJerseyNumber(b.number) ? Math.trunc(Number(b.number)) : 999;
+    if (an !== bn) return an - bn;
+    return String(stripCaptainSuffix(a.name) || "").localeCompare(String(stripCaptainSuffix(b.name) || ""));
+  });
+  const numbered = roster.filter((p) => hasJerseyNumber(p.number));
+  const dupes = new Set();
+  const seen = new Set();
+  numbered.forEach((p) => {
+    const n = Math.trunc(Number(p.number));
+    if (seen.has(n)) dupes.add(n);
+    seen.add(n);
+  });
+  const addOpt = `<option value="">Add new</option>`;
+  if (!roster.length) return `${addOpt}<option value="" disabled>No players</option>`;
+  return (
+    addOpt +
+    roster
+      .map((p) => {
+        const sel = p.id === selectedId ? " selected" : "";
+        const name = stripCaptainSuffix(p.name) || "Player";
+        let label = "—";
+        if (hasJerseyNumber(p.number)) {
+          const n = Math.trunc(Number(p.number));
+          label = dupes.has(n) ? `${n} · ${name}` : String(n);
+        } else {
+          label = `— · ${name}`;
+        }
+        return `<option value="${esc(p.id)}"${sel} title="${esc(name)}">${esc(label)}</option>`;
+      })
+      .join("")
+  );
+}
+
 function playerTransferPickOptions(teamId, selectedId) {
   const roster = teamId ? playersForTeam(teamId) : [];
   if (!roster.length) return `<option value="">— No players —</option>`;
@@ -9734,6 +10990,7 @@ function panelPlayers() {
     ? $("#playerTeam")?.value || teamId || teams[0]?.id || ""
     : teamId || teams[0]?.id || "";
   const addTeamOpts = teamOptionTags(teams, addTeamId, { igGaps: true });
+  const jerseyPickId = playerFormDraft?.editId || "";
   const leaguePlayers = leaguePlayersForAdmin(leagueFilter);
   const teamNameById = Object.fromEntries(teams.map((t) => [t.id, t.name]));
   const overviewStats =
@@ -9952,15 +11209,9 @@ function panelPlayers() {
                       : ""
                   }
                   <button type="button" class="mw-btn-ghost players-auto-btn" id="btnFillBlankPitchLabels">Fill blank pitch labels</button>
+                  <button type="button" class="mw-btn-ghost players-auto-btn" id="btnBulkPositionEntry">Bulk Position Entry</button>
                   </div>
                 </div>
-                <details class="players-toolbar-advanced">
-                  <summary>Advanced / reset</summary>
-                  <div class="players-toolbar-advanced__body">
-                    <button type="button" class="mw-btn-danger players-auto-btn" id="btnResetClubMatchPositions" title="Clear saved match positions for every player at this club, all gameweeks">Reset match positions</button>
-                    <p class="admin-muted players-toolbar-hint mb-0">Clears saved match positions for every player at this club across all gameweeks. Requires confirmation.</p>
-                  </div>
-                </details>
                 <span class="admin-muted players-toolbar-hint">${
                   playerCount > 1
                     ? "Position / jersey tools reorder the squad. Pitch labels fill empty short names only."
@@ -9969,6 +11220,7 @@ function panelPlayers() {
               </div>`
             : ""
         }
+        ${!isOverview && teamId ? bulkPositionEntryPanelHtml(teamId) : ""}
         ${rosterBody}
       </section>
 
@@ -10025,6 +11277,13 @@ function panelPlayers() {
         <div id="playerProfileSummary" class="player-profile-summary admin-hidden" hidden></div>
         <div id="playerMatchPositions" class="player-match-pos admin-hidden" hidden></div>
         <div id="playerLineupSection" class="player-lineup admin-hidden" hidden></div>
+        <div class="players-form-details-shell">
+        <div class="players-form-jersey-pick">
+          <label class="players-form-jersey-pick__label" for="playerJerseyPick">No.</label>
+          <div class="mw-select-wrap">
+            <select id="playerJerseyPick" class="mw-select" aria-label="Pick player by jersey number"${teams.length ? "" : " disabled"}>${playerJerseyPickOptions(addTeamId, jerseyPickId)}</select>
+          </div>
+        </div>
         <details class="players-form-details" id="playerFormDetails" open>
           <summary class="players-form-details__summary">Player details</summary>
         <div class="row g-2 g-md-3 players-form-fields">
@@ -10096,6 +11355,13 @@ function panelPlayers() {
               <p class="mw-field-note admin-muted" id="playerRoleNote">Specific spot — used for default squad sort order. ST saves as CF, CDM as DM, CAM as AM.</p>
             </div>
           </div>
+          <div class="col-12">
+            <div class="mw-field">
+              <label>Position counts</label>
+              <p class="mw-field-note admin-muted">Manual tally of how many times this player has been used in each position. Leave blank if unknown. This does not use match data.</p>
+              <div class="player-pos-counts" id="playerPosCounts">${playerPositionCountFieldsHtml()}</div>
+            </div>
+          </div>
           ${isWorldCup ? `<div class="col-12 col-md-6 col-lg-4"><div class="mw-field"><label for="playerClub">Club</label><input id="playerClub" class="mw-input" placeholder="e.g. Barcelona, Chelsea" /></div></div>` : ""}
           <div class="col-12 col-md-6 col-lg-4">
             <div class="mw-field">
@@ -10140,6 +11406,7 @@ function panelPlayers() {
           </div>
         </div>
         </details>
+        </div>
       </section>
     </div>
   `;
@@ -10256,20 +11523,11 @@ function matchesWeekTileHtml(weekNum, { count, results, published }) {
   </div>`;
 }
 
-function openMatchesInMatchweek(weekNum, matchId = "") {
-  const meta = FCDataStore.getLeagueMeta(leagueFilter);
-  const isWc = typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter);
-  const nextMw = Number(weekNum) > 0 ? Number(weekNum) : meta.matchweek ?? 1;
-  FCDataStore.setLeagueMeta(leagueFilter, {
-    ...meta,
-    matchweek: nextMw,
-    matchweekTitle: isWc ? meta.matchweekTitle || "Group Stage" : `Matchweek ${nextMw}`,
-  });
-  if (matchId) matchEditId = matchId;
-  activeTab = "league";
+function openMatchesInMatchweek() {
+  activeTab = "overview";
   renderNav();
   renderPanel();
-  toast(matchId ? "Opened in Matchweek editor" : `Matchweek ${nextMw} — set up fixtures here`);
+  toast("Matchweek tools are not part of SquadCentral 2.0");
 }
 
 function matchesForBrowseWeek(leagueId, weekNum) {
@@ -11646,10 +12904,14 @@ function transferTeamKey(leagueId, teamId) {
 
 function transferRowKey(row) {
   const id = String(row?.id ?? "").trim();
-  if (id) return `id:${id}`;
   const player = stripCaptainSuffix(String(row?.player ?? "").trim());
   const other = String(row?.otherClub ?? "").trim();
-  return `p:${player}|o:${other}`;
+  const club = String(row?.club ?? "").trim();
+  const date = String(row?.date ?? "").trim();
+  const playerId = String(row?.playerId ?? "").trim();
+  // Duplicate historical ids exist; never collapse distinct rows on id alone.
+  if (id) return `id:${id}|p:${player}|pid:${playerId}|c:${club}|o:${other}|d:${date}`;
+  return `p:${player}|pid:${playerId}|c:${club}|o:${other}|d:${date}`;
 }
 
 function mergeTransferDirectionLists(storeRows, cachedRows, leagueId, teamId) {
@@ -11818,14 +13080,25 @@ function readTransfersDraftFromDom() {
 
 function saveTransfersFromDom(options = {}) {
   const { silent = false } = options;
+  if (transferListSaveBusy) {
+    if (!silent) toast("Transfer list save already in progress");
+    return false;
+  }
   if (!transferTeamFilter || leagueFilter === "worldcup") return false;
   const teamName = state().teams.find((t) => t.id === transferTeamFilter)?.name ?? "";
   if (!teamName) return false;
   const teamLists = {};
+  let nameOnly = 0;
+  let linked = 0;
   for (const section of ADMIN_TRANSFER_SECTIONS) {
     teamLists[section.key] = sortTransfersNewestFirst(
       readTransfersTable(`#${section.tableId}`, section.key, teamName),
     );
+    for (const row of teamLists[section.key]) {
+      const link = transferLinkState(row);
+      if (link.key === "linked") linked += 1;
+      else if (String(row.player || "").trim()) nameOnly += 1;
+    }
   }
   const fullLists = replaceTransferWindowSlice(
     fullTransferListsForTeam(leagueFilter, transferTeamFilter),
@@ -11833,21 +13106,116 @@ function saveTransfersFromDom(options = {}) {
     transferEditorWindow,
   );
   const merged = mergeTeamTransfersIntoLeague(leagueFilter, transferTeamFilter, fullLists);
-  FCDataStore.setTransfers(leagueFilter, merged);
-  syncToAppArrays();
-  clearTransferEditsForTeam(leagueFilter, transferTeamFilter);
-  if (!silent) toast(`Transfers saved for ${teamName}`);
-  return true;
+  transferListSaveBusy = true;
+  try {
+    const result = FCDataStore.setTransfers(leagueFilter, merged);
+    if (result && result.ok === false) {
+      if (!silent) toast(result.error?.message || "Could not save transfer lists");
+      return false;
+    }
+    syncToAppArrays();
+    clearTransferEditsForTeam(leagueFilter, transferTeamFilter);
+    if (!silent) {
+      const bits = [`Transfers list saved for ${teamName}`];
+      if (nameOnly) bits.push(`${nameOnly} name-only (listing only — no roster move)`);
+      if (linked) bits.push(`${linked} linked`);
+      toast(bits.join(" · "));
+    }
+    return true;
+  } finally {
+    transferListSaveBusy = false;
+  }
 }
 
 function transfersStatChipsHtml(inCount, promotedCount, outCount, loanReturnCount, loanRecallCount) {
+  const total = inCount + promotedCount + outCount + loanReturnCount + loanRecallCount;
   return `<div class="transfers-stat-row" aria-label="Transfer summary">
+    <span class="transfers-stat-chip transfers-stat-chip--total"><span class="transfers-stat-chip__label">Total</span><span class="transfers-stat-chip__val">${total}</span></span>
     <span class="transfers-stat-chip transfers-stat-chip--in"><span class="transfers-stat-chip__label">In</span><span class="transfers-stat-chip__val">${inCount}</span></span>
     <span class="transfers-stat-chip transfers-stat-chip--promoted"><span class="transfers-stat-chip__label">Promoted</span><span class="transfers-stat-chip__val">${promotedCount}</span></span>
     <span class="transfers-stat-chip transfers-stat-chip--out"><span class="transfers-stat-chip__label">Out</span><span class="transfers-stat-chip__val">${outCount}</span></span>
     <span class="transfers-stat-chip transfers-stat-chip--return"><span class="transfers-stat-chip__label">Return</span><span class="transfers-stat-chip__val">${loanReturnCount}</span></span>
     <span class="transfers-stat-chip transfers-stat-chip--recall"><span class="transfers-stat-chip__label">Recall</span><span class="transfers-stat-chip__val">${loanRecallCount}</span></span>
   </div>`;
+}
+
+function transferLinkState(t) {
+  const playerId = String(t?.playerId ?? "").trim();
+  if (playerId && state().players.some((p) => p.id === playerId)) {
+    return { key: "linked", label: "Linked player", title: "Linked to a SquadCentral player — roster moves use this stable ID" };
+  }
+  if (playerId) {
+    return { key: "stale", label: "Needs review", title: "Stored playerId no longer matches a live player — listing only until reviewed" };
+  }
+  const name = String(t?.player ?? "").trim();
+  if (!name) return { key: "empty", label: "New", title: "Empty transfer entry" };
+  return { key: "name", label: "Name only", title: "Listing-only record — saving lists does not move a squad player" };
+}
+
+function transferLinkBadgeHtml(t) {
+  const link = transferLinkState(t);
+  return `<span class="transfers-link-badge transfers-link-badge--${esc(link.key)}" title="${esc(link.title)}">${esc(link.label)}</span>`;
+}
+
+function transferEffectPreviewHtml(mode, player, fromName, toName, { listingOnly = false } = {}) {
+  if (listingOnly) {
+    return `<div class="transfers-preview transfers-preview--listing" role="status">
+      <strong>Listing only</strong>
+      <p>This saves a transfer list row. It does <em>not</em> move a SquadCentral player or change Squad Depth.</p>
+    </div>`;
+  }
+  return `<div class="transfers-preview transfers-preview--roster" role="status">
+    <strong>Roster move preview</strong>
+    <ul>
+      <li>Player: <strong>${esc(player?.name || "—")}</strong> <span class="admin-muted">(${esc(player?.id || "")})</span></li>
+      <li>From: ${esc(fromName || "—")}</li>
+      <li>To: ${esc(toName || "—")}</li>
+      <li>Category: ${esc(transferCategoryLabel(mode))}</li>
+      <li>Squad assignment: <strong>will change</strong></li>
+      <li>Squad Depth refs for this player: <strong>cleared on move</strong> (existing behaviour)</li>
+      <li>Historical lineups &amp; positions: <strong>preserved</strong></li>
+    </ul>
+  </div>`;
+}
+
+function applyTransferListFilters() {
+  const q = String(transferListSearch || "").trim().toLowerCase();
+  const cat = String(transferCategoryView || "all");
+  let visibleCards = 0;
+  for (const section of ADMIN_TRANSFER_SECTIONS) {
+    const wrap = document.querySelector(`.transfers-section--${section.key}`);
+    const list = $(`#${section.tableId}`);
+    if (!wrap || !list) continue;
+    const sectionAllowed =
+      cat === "all" || cat === "linked" || cat === "name" || cat === section.key;
+    let sectionVisible = 0;
+    for (const card of list.querySelectorAll(".transfers-card")) {
+      const player =
+        transferCardInputValue(card, ".tr-player") ||
+        card.querySelector(".transfers-card__summary-title")?.textContent ||
+        "";
+      const club =
+        card.querySelector(".tr-from")?.value ||
+        card.querySelector(".tr-to")?.value ||
+        "";
+      const link = card.getAttribute("data-tr-link") || "";
+      const hay = `${player} ${club}`.toLowerCase();
+      let show = sectionAllowed;
+      if (show && q && !hay.includes(q)) show = false;
+      if (show && cat === "linked" && link !== "linked") show = false;
+      if (show && cat === "name" && link !== "name" && link !== "stale") show = false;
+      card.classList.toggle("admin-hidden", !show);
+      if (show) {
+        sectionVisible += 1;
+        visibleCards += 1;
+      }
+    }
+    const hideSection =
+      !sectionAllowed || ((q || cat === "linked" || cat === "name") && sectionVisible === 0);
+    wrap.classList.toggle("admin-hidden", hideSection);
+  }
+  const countEl = $("#transferListFilterCount");
+  if (countEl) countEl.textContent = `${visibleCards} shown`;
 }
 
 function transferFeeSummaryLabel(fee) {
@@ -12001,7 +13369,10 @@ function appendClubTransferRow(leagueId, teamId, direction, rowFields) {
   for (const key of keys) lists[key] = [...(baseLists?.[key] ?? [])];
   lists[direction] = [...lists[direction], row];
   const merged = mergeTeamTransfersIntoLeague(leagueId, teamId, lists);
-  FCDataStore.setTransfers(leagueId, merged);
+  const result = FCDataStore.setTransfers(leagueId, merged);
+  if (result && result.ok === false) {
+    return { ok: false, error: result.error?.message || result.error || "Could not persist transfer row." };
+  }
   transferEditsByTeam.set(cacheKey, transfersForTeam(leagueId, teamId));
   return { ok: true, row };
 }
@@ -12088,15 +13459,15 @@ function transferDbPickerHtml(mode, homeTeamId, homeLeagueId) {
   const radioName = `tr-src-${mode}-${Math.random().toString(36).slice(2, 9)}`;
   return `
     <div class="tr-source-chooser" role="radiogroup" aria-label="Player source">
-      <p class="tr-source-chooser__lead">Is this player already in our database?</p>
+      <p class="tr-source-chooser__lead">Prefer an existing SquadCentral player when possible.</p>
       <div class="tr-source-chooser__options">
         <label class="tr-source-option">
           <input type="radio" class="tr-src-mode" name="${esc(radioName)}" value="db" checked />
-          <span>Yes, player exists in database</span>
+          <span>Yes — linked player (moves roster + paired list)</span>
         </label>
         <label class="tr-source-option">
           <input type="radio" class="tr-src-mode" name="${esc(radioName)}" value="manual" />
-          <span>No, enter details manually</span>
+          <span>No — name-only listing (or external player)</span>
         </label>
       </div>
     </div>
@@ -12214,6 +13585,7 @@ function refreshTransferDbDestTeamSelect(card) {
 }
 
 function applyDbLinkedTransferFromCard(card) {
+  if (transferApplyBusy) return toast("Transfer already in progress — wait for it to finish");
   const mode = card.getAttribute("data-dir") || "in";
   if (!transferSupportsDbPick(mode)) return;
   const homeTeamId = transferTeamFilter;
@@ -12288,13 +13660,55 @@ function applyDbLinkedTransferFromCard(card) {
       ? "Loan Recall"
       : "Loan Return";
 
+  // Soft duplicate guard: same linked player already listed for this club/window/category
+  const existingHome = transferListsForEditor(homeLeagueId, homeTeamId)?.[homeDirection] || [];
+  const linkedDup = existingHome.filter((row) => String(row.playerId || "").trim() === playerId);
+  if (linkedDup.length) {
+    // Hard block when the player is no longer at the source club (already moved).
+    if (player.teamId !== fromTeamId) {
+      return toast(
+        `${player.name} already has a linked ${transferCategoryLabel(homeDirection)} row and is not at ${fromName} — refuse repeat roster move.`,
+      );
+    }
+    if (
+      !confirm(
+        `${player.name} already appears in ${transferCategoryLabel(homeDirection)} for ${homeTeam.name} (linked id).\n\nA second apply would move the roster again. Continue only for a legitimate later move (e.g. return then re-transfer).`,
+      )
+    ) {
+      return;
+    }
+  } else if (
+    existingHome.some(
+      (row) =>
+        !String(row.playerId || "").trim() &&
+        transferPlayersMatch(row.player, player.name) &&
+        transferPlayersMatch(row.otherClub, otherTeam.name),
+    )
+  ) {
+    if (
+      !confirm(
+        `${player.name} already appears as a name-only ${transferCategoryLabel(homeDirection)} row.\n\nApply linked roster move anyway? Lists will gain a second row.`,
+      )
+    ) {
+      return;
+    }
+  }
+
+  const ndHint =
+    typeof NationalDuty !== "undefined" &&
+    NationalDuty.findDutyEntryForPlayer?.(state().teams, playerId)
+      ? "\n• National Duty: keep on duty and move the duty row to the destination club"
+      : "\n• National Duty: unchanged (player not on a duty list)";
+
   if (
     !confirm(
-      `${player.name}: ${fromName} → ${toName}\n\nThis will:\n• Move the existing player record (no duplicate)\n• Add ${transferCategoryLabel(homeDirection)} for ${homeTeam.name}\n• Add ${pairLabel} for ${otherTeam.name}\n\nContinue?`,
+      `${player.name}: ${fromName} → ${toName}\n\nRoster move preview:\n• Keep stable player ID (${player.id})\n• Change current club assignment\n• Clear Squad Depth refs for this player (existing behaviour)\n• Preserve historical lineups & positions${ndHint}\n• Add ${transferCategoryLabel(homeDirection)} for ${homeTeam.name}\n• Add ${pairLabel} for ${otherTeam.name}\n\nContinue?`,
     )
   ) {
     return;
   }
+
+  if (nationalDutyDirty && !confirmLeaveNationalDuty()) return;
 
   stashTransferEditsFromDom();
 
@@ -12304,41 +13718,88 @@ function applyDbLinkedTransferFromCard(card) {
   );
   if (!jersey.ok) return toast(jersey.error || "Could not resolve jersey number");
 
-  const moved = FCDataStore.transferPlayer(jersey.playerId, toTeamId, { fromTeamId });
-  if (!moved.ok) return alert(moved.error);
+  // Re-check player still at source before mutating (prevents double-submit races)
+  const liveBefore = state().players.find((p) => p.id === jersey.playerId);
+  if (!liveBefore || liveBefore.teamId !== fromTeamId) {
+    return toast("Player club changed before apply — refresh and try again");
+  }
 
-  const eventId = makeTransferEventId();
-  const finalPlayerId = moved.player?.id || jersey.playerId;
-  const playerName = moved.player?.name || player.name;
+  transferApplyBusy = true;
+  const applyBtn = card.querySelector(".tr-db-apply");
+  if (applyBtn) applyBtn.disabled = true;
 
-  const homeRow = {
-    player: playerName,
-    otherClub: otherTeam.name,
-    fee: feeFinal,
-    date,
-    playerId: finalPlayerId,
-    eventId,
-  };
-  const otherRow = {
-    player: playerName,
-    otherClub: homeTeam.name,
-    fee: feeFinal,
-    date,
-    playerId: finalPlayerId,
-    eventId,
-  };
+  try {
+    const moved = FCDataStore.transferPlayer(jersey.playerId, toTeamId, { fromTeamId });
+    if (!moved.ok) {
+      alert(moved.error || "Transfer failed");
+      return;
+    }
 
-  const homeAdd = appendClubTransferRow(homeLeagueId, homeTeamId, homeDirection, homeRow);
-  if (!homeAdd.ok) return alert(homeAdd.error || "Failed to save home transfer row");
+    const eventId = makeTransferEventId();
+    const finalPlayerId = moved.player?.id || jersey.playerId;
+    const playerName = moved.player?.name || player.name;
 
-  const otherAdd = appendClubTransferRow(otherLeagueId, otherTeamId, otherDirection, otherRow);
-  if (!otherAdd.ok) return alert(otherAdd.error || "Failed to save paired transfer row");
+    const homeRow = {
+      player: playerName,
+      otherClub: otherTeam.name,
+      fee: feeFinal,
+      date,
+      playerId: finalPlayerId,
+      eventId,
+    };
+    const otherRow = {
+      player: playerName,
+      otherClub: homeTeam.name,
+      fee: feeFinal,
+      date,
+      playerId: finalPlayerId,
+      eventId,
+    };
 
-  syncToAppArrays();
-  clearTransferEditsForTeam(homeLeagueId, homeTeamId);
-  clearTransferEditsForTeam(otherLeagueId, otherTeamId);
-  toast(`${playerName} moved · paired ${transferCategoryLabel(homeDirection)} / ${pairLabel} saved`);
-  renderPanel();
+    const homeAdd = appendClubTransferRow(homeLeagueId, homeTeamId, homeDirection, homeRow);
+    if (!homeAdd.ok) {
+      const undo = FCDataStore.transferPlayer(finalPlayerId, fromTeamId, { fromTeamId: toTeamId });
+      alert(
+        (homeAdd.error || "Failed to save home transfer row") +
+          (undo.ok ? "\n\nRoster move was rolled back." : "\n\nWARNING: roster moved but list save failed — fix manually."),
+      );
+      return;
+    }
+
+    const otherAdd = appendClubTransferRow(otherLeagueId, otherTeamId, otherDirection, otherRow);
+    if (!otherAdd.ok) {
+      // Best-effort: remove the home row we just wrote for this eventId, then undo roster.
+      try {
+        const lists = transfersForTeam(homeLeagueId, homeTeamId);
+        const keys = FCDataStore?.TRANSFER_LIST_KEYS ?? ["in", "out", "promoted", "loanReturn", "loanRecall"];
+        const cleaned = {};
+        for (const key of keys) {
+          cleaned[key] = (lists?.[key] ?? []).filter((r) => r.eventId !== eventId);
+        }
+        FCDataStore.setTransfers(homeLeagueId, mergeTeamTransfersIntoLeague(homeLeagueId, homeTeamId, cleaned));
+      } catch {
+        /* ignore */
+      }
+      const undo = FCDataStore.transferPlayer(finalPlayerId, fromTeamId, { fromTeamId: toTeamId });
+      alert(
+        (otherAdd.error || "Failed to save paired transfer row") +
+          (undo.ok ? "\n\nRoster move was rolled back." : "\n\nWARNING: partial transfer — review roster and lists."),
+      );
+      return;
+    }
+
+    syncToAppArrays();
+    clearTransferEditsForTeam(homeLeagueId, homeTeamId);
+    clearTransferEditsForTeam(otherLeagueId, otherTeamId);
+    const ndBit = moved.nationalDutyMigrated ? " · National Duty moved with player" : "";
+    toast(
+      `${playerName} moved · paired ${transferCategoryLabel(homeDirection)} / ${pairLabel} saved${ndBit}`,
+    );
+    renderPanel();
+  } finally {
+    transferApplyBusy = false;
+    if (applyBtn) applyBtn.disabled = false;
+  }
 }
 
 function transferTableRowHtml(mode, teamId, t, i, { folded = true } = {}) {
@@ -12350,6 +13811,7 @@ function transferTableRowHtml(mode, teamId, t, i, { folded = true } = {}) {
   const foldedClass = folded ? " is-folded" : "";
   const hasPlayer = Boolean(String(t.player ?? "").trim());
   const showDbChooser = transferSupportsDbPick(mode) && !hasPlayer;
+  const link = transferLinkState(t);
   const summary = transferCardSummaryHtml(
     {
       player: t.player,
@@ -12361,6 +13823,12 @@ function transferTableRowHtml(mode, teamId, t, i, { folded = true } = {}) {
     { showFee },
   );
   const homeLeagueId = state().teams.find((x) => x.id === teamId)?.leagueId || leagueFilter;
+  const listingNote =
+    !showDbChooser && link.key === "name"
+      ? `<p class="transfers-listing-note admin-muted">Name-only listing — Save updates the transfer list only. Use <strong>Yes, player exists</strong> on a new row to move a roster player.</p>`
+      : link.key === "linked"
+        ? `<p class="transfers-listing-note admin-muted">Linked player <code>${esc(t.playerId)}</code> — editing descriptive fields here does not reverse the roster move.</p>`
+        : "";
   return `
     <article
       class="tr-sort-row transfers-card transfers-row transfers-row--${esc(mode)}${foldedClass}${showDbChooser ? " transfers-card--db" : ""}"
@@ -12370,6 +13838,7 @@ function transferTableRowHtml(mode, teamId, t, i, { folded = true } = {}) {
       data-id="${esc(t.id ?? "")}"
       data-player-id="${esc(t.playerId ?? "")}"
       data-event-id="${esc(t.eventId ?? "")}"
+      data-tr-link="${esc(link.key)}"
       data-tr-sort-key="${esc(sortKey)}"
     >
       <div class="transfers-card__top">
@@ -12386,6 +13855,7 @@ function transferTableRowHtml(mode, teamId, t, i, { folded = true } = {}) {
           <span class="transfers-card__summary">${summary}</span>
         </button>
         <div class="transfers-card__actions">
+          ${transferLinkBadgeHtml(t)}
           ${transferSquadStatusHtml(teamId, t.player, mode)}
           <button type="button" class="mw-btn-danger transfers-del-btn tr-del" title="Remove this transfer entry" aria-label="Remove entry">
             <span class="transfers-del-btn__x" aria-hidden="true">×</span>
@@ -12394,13 +13864,15 @@ function transferTableRowHtml(mode, teamId, t, i, { folded = true } = {}) {
         </div>
       </div>
       <div class="transfers-card__body">
+        ${listingNote}
         ${
           showDbChooser
             ? `${transferDbPickerHtml(mode, teamId, homeLeagueId)}
         <div class="tr-manual-panel admin-hidden">
           ${transferManualFieldsHtml(mode, teamId, t)}
+          ${transferEffectPreviewHtml(mode, null, "", "", { listingOnly: true })}
         </div>`
-            : transferManualFieldsHtml(mode, teamId, t)
+            : `${transferManualFieldsHtml(mode, teamId, t)}${link.key === "name" || link.key === "empty" ? transferEffectPreviewHtml(mode, null, "", "", { listingOnly: true }) : ""}`
         }
       </div>
     </article>`;
@@ -12507,10 +13979,20 @@ function panelTransfers() {
           </div>
           <div class="transfers-section-actions">
             <button type="button" class="mw-btn-ghost transfers-sort-btn" data-sort-transfers="${esc(section.key)}" ${rows.length ? "" : " disabled"}>Sort by date</button>
-            <button type="button" class="mw-btn-ghost transfers-add-btn transfers-add-btn--${esc(section.key)}" id="${esc(section.btnId)}">${esc(section.btnLabel)}</button>
+            <button type="button" class="mw-btn-primary transfers-add-btn transfers-add-btn--${esc(section.key)}" id="${esc(section.btnId)}">${esc(section.btnLabel)}</button>
           </div>
         </section>`;
   }).join("");
+
+  const categoryFilterHtml = `<div class="transfers-cat-filter" role="toolbar" aria-label="Transfer category filter">
+    <button type="button" class="transfers-cat-filter__btn${transferCategoryView === "all" ? " is-active" : ""}" data-tr-cat="all">All</button>
+    ${ADMIN_TRANSFER_SECTIONS.map(
+      (s) =>
+        `<button type="button" class="transfers-cat-filter__btn${transferCategoryView === s.key ? " is-active" : ""}" data-tr-cat="${esc(s.key)}">${esc(s.title.replace(/^Transfers\s+/i, ""))}</button>`,
+    ).join("")}
+    <button type="button" class="transfers-cat-filter__btn${transferCategoryView === "linked" ? " is-active" : ""}" data-tr-cat="linked">Linked</button>
+    <button type="button" class="transfers-cat-filter__btn${transferCategoryView === "name" ? " is-active" : ""}" data-tr-cat="name">Name only</button>
+  </div>`;
 
   return `
     <div class="mw-page transfers-page">
@@ -12523,8 +14005,8 @@ function panelTransfers() {
         <div class="mw-hero__grid">
           <div class="mw-hero__copy">
             <p class="mw-eyebrow mw-eyebrow--live">Market moves</p>
-            <h2 class="mw-heading">Transfers</h2>
-            <p class="mw-lead">Choose league and club — set <strong>In</strong>, <strong>Promoted</strong>, <strong>Out</strong>, <strong>Loan Return</strong>, and <strong>Recall</strong> for that team. For market moves, pick an existing player (League → Team → Player) to reuse the roster record and auto-create the paired opposite entry.</p>
+            <h2 class="mw-heading">Transfer Centre</h2>
+            <p class="mw-lead">Organise <strong>In</strong>, <strong>Promoted</strong>, <strong>Out</strong>, <strong>Loan Return</strong>, and <strong>Recall</strong> for one club and window. Prefer <strong>Yes, player exists</strong> to move a linked SquadCentral player. Manual name rows are <strong>listing only</strong> until you use +/− Squad.</p>
             ${transfersStatChipsHtml(inCount, promotedCount, outCount, loanReturnCount, loanRecallCount)}
           </div>
           <aside class="mw-hero__aside">
@@ -12546,7 +14028,7 @@ function panelTransfers() {
           <div class="mw-card-head__icon mw-card-head__icon--transfer" aria-hidden="true"></div>
           <div>
             <h3>Club transfers</h3>
-            <p>Edits apply to the selected club and the selected window only. Summer rows stay put when you switch to Winter. Save when that window’s lists are ready — or restore from <code>data.json</code> to undo local changes.</p>
+            <p>Summer and winter stay separate. Linked-player Apply moves the roster once; Save transfers writes list rows only and does not reverse completed moves.</p>
           </div>
         </div>
         <div class="transfers-filter-bar">
@@ -12571,17 +14053,29 @@ function panelTransfers() {
                 <p class="mw-field-note admin-muted mb-0">Rows already entered stay on <strong>Summer</strong>. Use <strong>Winter</strong> for the January window so the two lists never mix.</p>
               </div>
             </div>
+            <div class="col-12 col-md-6 col-lg-5">
+              <div class="mw-field mb-0">
+                <label for="transferListSearch">Search transfers</label>
+                <input id="transferListSearch" class="mw-input" type="search" value="${esc(transferListSearch)}" placeholder="Player or club" autocomplete="off" />
+              </div>
+            </div>
+            <div class="col-12 col-md-6 col-lg-7">
+              ${categoryFilterHtml}
+              <span class="admin-muted transfers-filter-count" id="transferListFilterCount"></span>
+            </div>
           </div>
         </div>
 
-        ${tmTransferSyncPanelHtml(team)}
-
-        <p class="transfers-order-hint admin-muted">Each list saves <strong>newest date first</strong> on the public Transfers tab. Use <strong>Sort by date</strong> after editing dates, then Save. Drag ⠿ is optional preview only.</p>
+        <details class="transfers-secondary">
+          <summary>Transfermarkt sync &amp; sharing tools</summary>
+          ${tmTransferSyncPanelHtml(team)}
+          <p class="transfers-order-hint admin-muted">Each list saves <strong>newest date first</strong> on the public Transfers tab. Use <strong>Sort by date</strong> after editing dates, then Save. Drag ⠿ is optional preview only.</p>
+        </details>
 
         <div class="transfers-sections">${transferSectionsHtml}</div>
 
-        <div class="transfers-form-footer">
-          <button type="button" class="mw-btn-primary transfers-save-btn" id="btnSaveTransfers">Save transfers for ${esc(team?.name ?? "club")}</button>
+        <div class="transfers-form-footer transfers-form-footer--sticky">
+          <button type="button" class="mw-btn-primary transfers-save-btn" id="btnSaveTransfers">Save transfer lists for ${esc(team?.name ?? "club")}</button>
           <button type="button" class="mw-btn-ghost transfers-restore-btn" id="btnRestoreTransfers">Restore from data.json</button>
         </div>
       </section>
@@ -12805,27 +14299,61 @@ function matchLogGaForPlayer(match, teamId, playerName) {
   return { goals, assists };
 }
 
-function matchLogRowHtml(player, slot, ga) {
+function matchLogPositionSourceForPlayer(match, teamId, playerId) {
+  if (!match?.id || !playerId) return { source: "", tag: "", recorded: false };
+  const rec = typeof playerPositionRecordFor === "function" ? playerPositionRecordFor(playerId, match.id) : null;
+  if (rec && String(rec.status || "").toLowerCase() === "played" && String(rec.position || "").trim()) {
+    const src = rec.source === "lineup" ? "lineup" : "manual";
+    const eligible =
+      src !== "lineup" ||
+      (typeof isFixtureEligibleForLineupAppearances === "function"
+        ? isFixtureEligibleForLineupAppearances(match)
+        : ["FT", "AET", "PEN"].includes(String(match.status || "").toUpperCase()));
+    return {
+      source: src,
+      tag: String(rec.position || "").trim().toUpperCase(),
+      recorded: true,
+      eligible,
+      status: rec.status,
+    };
+  }
+  return { source: "", tag: "", recorded: false, eligible: false, status: "" };
+}
+
+function matchLogRowHtml(player, slot, ga, posMeta = {}) {
   const inXi = Boolean(slot);
-  const tag = slot?.tag ?? "";
+  const tag = slot?.tag ?? posMeta.tag ?? "";
   const mins = slot?.minutes != null && slot?.minutes !== "" ? slot.minutes : "";
   const yc = !!slot?.yellow;
   const rc = !!slot?.red;
-  return `<tr class="matchlog-row" data-player-id="${esc(player.id)}">
+  const srcLabel =
+    posMeta.recorded && posMeta.source === "manual"
+      ? `<span class="matchlog-src matchlog-src--manual" title="Manual position record (authoritative)">Manual</span>`
+      : posMeta.recorded && posMeta.source === "fetched"
+        ? `<span class="matchlog-src matchlog-src--fetched" title="Independently fetched Sofascore position (survives absent saved XI)${posMeta.eligible ? "" : " · fixture not appearance-eligible"}">Fetched${posMeta.eligible ? "" : " · n/a"}</span>`
+      : posMeta.recorded && posMeta.source === "lineup"
+        ? `<span class="matchlog-src matchlog-src--lineup" title="Lineup-derived position${posMeta.eligible ? "" : " (fixture not appearance-eligible)"}">Lineup${posMeta.eligible ? "" : " · n/a"}</span>`
+        : inXi
+          ? `<span class="matchlog-src matchlog-src--xi" title="In saved starting XI">XI</span>`
+          : `<span class="matchlog-src matchlog-src--open" title="No recorded position for this fixture">—</span>`;
+  const needsReview = inXi && !String(tag || "").trim();
+  const searchHay = `${player.number || ""} ${stripCaptainSuffix(player.name)} ${tag}`.toLowerCase();
+  return `<tr class="matchlog-row${needsReview ? " is-needs-review" : ""}${inXi ? " is-xi" : ""}" data-player-id="${esc(player.id)}" data-ml-search="${esc(searchHay)}" data-ml-pos="${esc(String(tag || "").toUpperCase())}" data-ml-xi="${inXi ? "1" : "0"}" data-ml-recorded="${posMeta.recorded ? "1" : "0"}" data-ml-needs="${needsReview ? "1" : "0"}">
     <td class="matchlog-player">
       <span class="matchlog-num">${esc(player.number ?? "—")}</span>
       <span class="matchlog-name">${esc(stripCaptainSuffix(player.name))}</span>
+      ${srcLabel}
     </td>
     <td>
-      <label class="matchlog-inxi">
+      <label class="matchlog-inxi" title="Synced with Matchweek starting XI for this club">
         <input type="checkbox" class="ml-inxi"${inXi ? " checked" : ""} aria-label="In starting XI" />
       </label>
     </td>
     <td>
       <input class="ml-pos mw-input" type="text" value="${esc(tag)}" placeholder="CB" maxlength="6" aria-label="Position" ${inXi ? "" : "disabled"} />
     </td>
-    <td class="matchlog-ga" title="From Matchweek goal events">${ga.goals}</td>
-    <td class="matchlog-ga" title="From Matchweek goal events">${ga.assists}</td>
+    <td class="matchlog-ga" title="From Matchweek goal events (edit in Matchweek)">${ga.goals}</td>
+    <td class="matchlog-ga" title="From Matchweek goal events (edit in Matchweek)">${ga.assists}</td>
     <td>
       <input class="ml-mins mw-input" type="number" min="0" max="120" value="${esc(mins)}" placeholder="—" aria-label="Minutes" ${inXi ? "" : "disabled"} />
     </td>
@@ -12834,6 +14362,9 @@ function matchLogRowHtml(player, slot, ga) {
     </td>
     <td>
       <input type="checkbox" class="ml-rc" aria-label="Red card"${rc ? " checked" : ""}${inXi ? "" : " disabled"} />
+    </td>
+    <td class="matchlog-actions">
+      <button type="button" class="mw-btn-ghost mw-btn-ghost--sm ml-open-player" data-ml-open-player="${esc(player.id)}" title="Open player profile">Player</button>
     </td>
   </tr>`;
 }
@@ -13157,6 +14688,129 @@ function matchLogSeasonTallyHtml(team, leagueId) {
   </div>`;
 }
 
+function confirmLeaveMatchLog() {
+  if (!matchLogDirty) return true;
+  return window.confirm("You have unsaved Match Log changes. Leave without saving?");
+}
+
+function confirmLeaveNationalDuty() {
+  if (!nationalDutyDirty) return true;
+  return window.confirm("You have unsaved National Duty changes. Leave without saving?");
+}
+
+function markNationalDutyDirty(on = true) {
+  nationalDutyDirty = Boolean(on);
+  $("#ndUnsaved")?.classList.toggle("admin-hidden", !nationalDutyDirty);
+  $("#btnSaveNationalDuty")?.classList.toggle("is-unsaved", nationalDutyDirty);
+}
+
+function matchLogScoreLabel(match) {
+  if (!match) return "—";
+  const status = String(match.status || "NS").toUpperCase();
+  const score =
+    Array.isArray(match.score) && (match.score[0] != null || match.score[1] != null)
+      ? `${Number(match.score[0]) || 0}–${Number(match.score[1]) || 0}`
+      : "";
+  return score ? `${score} · ${status}` : status;
+}
+
+function matchLogFindAdjacentWeek(leagueId, teamId, week, dir) {
+  const ceiling = Math.max(leagueMatchweekCeiling(leagueId), week, 1);
+  const step = dir < 0 ? -1 : 1;
+  for (let w = week + step; w >= 1 && w <= ceiling; w += step) {
+    if (findTeamMatchForWeek(leagueId, teamId, w)) return w;
+  }
+  return 0;
+}
+
+function openMatchLogInMatchweek(match) {
+  if (!confirmLeaveMatchLog()) return;
+  matchLogDirty = false;
+  if (!match?.id) {
+    openMatchesInMatchweek(matchLogWeek || 1);
+    return;
+  }
+  openMatchesInMatchweek(matchLogWeek || parseMwNumber(match.matchday) || 1, match.id);
+}
+
+function openMatchLogInMatches() {
+  activeTab = "overview";
+  renderNav();
+  renderPanel();
+  toast("Match tools are not part of SquadCentral 2.0");
+}
+
+function openMatchLogPlayerProfile(playerId) {
+  if (!confirmLeaveMatchLog()) return;
+  matchLogDirty = false;
+  const player = state().players.find((p) => p.id === playerId);
+  if (!player) return toast("Player not found");
+  playersViewMode = "squad";
+  playerTeamFilter = player.teamId || matchLogTeamFilter;
+  playerSearchQuery = "";
+  playersPosFilter = "all";
+  playersIgGapOnly = false;
+  clearTmSyncState();
+  activeTab = "players";
+  renderNav();
+  renderPanel();
+  requestAnimationFrame(() => {
+    const editBtn = document.querySelector(`[data-edit-player="${CSS.escape(playerId)}"]`);
+    editBtn?.click();
+    editBtn?.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+}
+
+function applyMatchLogRowFilters() {
+  const body = $("#matchLogBody");
+  if (!body) return;
+  const q = String(matchLogSearch || "").trim().toLowerCase();
+  const pos = String(matchLogPosFilter || "all").toUpperCase();
+  const part = String(matchLogPartFilter || "all");
+  let visible = 0;
+  let needs = 0;
+  for (const row of body.querySelectorAll(".matchlog-row")) {
+    const hay = row.getAttribute("data-ml-search") || "";
+    const rowPos = String(row.getAttribute("data-ml-pos") || "").toUpperCase();
+    const xi = row.getAttribute("data-ml-xi") === "1";
+    const recorded = row.getAttribute("data-ml-recorded") === "1";
+    const need = row.getAttribute("data-ml-needs") === "1";
+    if (need) needs += 1;
+    let show = true;
+    if (q && !hay.includes(q)) show = false;
+    if (show && pos !== "ALL" && rowPos !== pos) show = false;
+    if (show && part === "xi" && !xi) show = false;
+    if (show && part === "not-xi" && xi) show = false;
+    if (show && part === "recorded" && !recorded) show = false;
+    if (show && part === "not-recorded" && recorded) show = false;
+    if (show && part === "needs-review" && !need) show = false;
+    row.classList.toggle("admin-hidden", !show);
+    if (show) visible += 1;
+  }
+  const countEl = $("#matchLogFilterCount");
+  if (countEl) {
+    countEl.textContent = `${visible} shown · ${needs} need review`;
+  }
+  const empty = $("#matchLogFilterEmpty");
+  if (empty) empty.classList.toggle("admin-hidden", visible > 0);
+}
+
+function matchLogSummaryChipsHtml({ team, week, match, side, opp, xiCount, recordedCount, needsReview }) {
+  const score = matchLogScoreLabel(match);
+  const fixture = match
+    ? `${side === "home" ? "H" : "A"} vs ${opp?.name ?? "—"}`
+    : "No fixture";
+  return `<div class="matchlog-summary" aria-label="Match log summary">
+    <span class="matchlog-summary__chip"><span class="matchlog-summary__label">Club</span><span class="matchlog-summary__val">${esc(team?.name ?? "—")}</span></span>
+    <span class="matchlog-summary__chip"><span class="matchlog-summary__label">MW</span><span class="matchlog-summary__val">${week}</span></span>
+    <span class="matchlog-summary__chip"><span class="matchlog-summary__label">Fixture</span><span class="matchlog-summary__val">${esc(fixture)}</span></span>
+    <span class="matchlog-summary__chip"><span class="matchlog-summary__label">Result</span><span class="matchlog-summary__val">${esc(score)}</span></span>
+    <span class="matchlog-summary__chip matchlog-summary__chip--xi"><span class="matchlog-summary__label">XI</span><span class="matchlog-summary__val">${xiCount}</span></span>
+    <span class="matchlog-summary__chip matchlog-summary__chip--pos"><span class="matchlog-summary__label">Recorded pos</span><span class="matchlog-summary__val">${recordedCount}</span></span>
+    <span class="matchlog-summary__chip matchlog-summary__chip--review"><span class="matchlog-summary__label">Need review</span><span class="matchlog-summary__val">${needsReview}</span></span>
+  </div>`;
+}
+
 function panelMatchLog() {
   const teams = teamsForLeague(leagueFilter);
   const leagueName = leagues().find((l) => l.id === leagueFilter)?.name ?? leagueFilter;
@@ -13184,30 +14838,124 @@ function panelMatchLog() {
   const squad = team ? playersForTeam(team.id) : [];
   const oppId = match ? (side === "home" ? match.awayTeamId : match.homeTeamId) : "";
   const opp = oppId ? state().teams.find((t) => t.id === oppId) : null;
+  const prevWeek = team ? matchLogFindAdjacentWeek(leagueFilter, team.id, matchLogWeek, -1) : 0;
+  const nextWeek = team ? matchLogFindAdjacentWeek(leagueFilter, team.id, matchLogWeek, 1) : 0;
+
+  const posTags = new Set();
+  let xiCount = 0;
+  let recordedCount = 0;
+  let needsReview = 0;
+  const rowMeta = new Map();
+  for (const p of squad) {
+    const slot = lineup.find((s) => findRosterPlayerForLineupSlot(team.id, s)?.id === p.id) || null;
+    const posMeta = match ? matchLogPositionSourceForPlayer(match, team.id, p.id) : { recorded: false, tag: "", source: "" };
+    if (slot) {
+      xiCount += 1;
+      const tag = String(slot.tag || posMeta.tag || "").trim().toUpperCase();
+      if (tag) posTags.add(tag);
+      if (!tag) needsReview += 1;
+    }
+    if (posMeta.recorded) recordedCount += 1;
+    rowMeta.set(p.id, { slot, posMeta });
+  }
+  for (const slot of lineup) {
+    const hit = findRosterPlayerForLineupSlot(team?.id, slot);
+    if (!hit && String(slot?.name || "").trim()) {
+      xiCount += 1;
+    }
+  }
+
+  const posFilterOpts = [
+    `<option value="all"${matchLogPosFilter === "all" ? " selected" : ""}>All positions</option>`,
+    ...[...posTags].sort().map(
+      (tag) =>
+        `<option value="${esc(tag)}"${String(matchLogPosFilter).toUpperCase() === tag ? " selected" : ""}>${esc(tag)}</option>`,
+    ),
+  ].join("");
+
+  const navBar =
+    match || (!isWc && team)
+      ? `<div class="matchlog-nav" role="toolbar" aria-label="Match log navigation">
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMatchLogPrev" ${prevWeek ? "" : "disabled"} title="Previous fixture for this club">← Prev fixture</button>
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMatchLogNext" ${nextWeek ? "" : "disabled"} title="Next fixture for this club">Next fixture →</button>
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMatchLogOpenMw" ${match ? "" : "disabled"} title="Edit results, goals and XI in Matchweek">Open Matchweek</button>
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMatchLogViewMatch" ${match ? "" : "disabled"} title="Browse this matchweek in Matches">View Match</button>
+          <span class="matchlog-nav__hint admin-muted">Matchweek = results &amp; goals · Match Logs = participation &amp; minutes</span>
+        </div>`
+      : "";
 
   let body = "";
   if (isWc) {
-    body = `<div class="matchlog-empty"><p>Match log is for club leagues. Use Matchweek for World Cup fixtures.</p></div>`;
+    body = `<div class="matchlog-empty"><p>Match Logs is for club leagues. Use <strong>Matchweek</strong> for World Cup fixtures.</p></div>`;
   } else if (!teams.length) {
     body = `<div class="matchlog-empty"><p>Add teams first, then return here.</p></div>`;
   } else if (!match) {
-    body = `<div class="matchlog-empty"><p>No fixture for <strong>${esc(team?.name ?? "this team")}</strong> in Matchweek ${matchLogWeek}.</p><p class="admin-muted">Add the fixture in Matchweek / Matches first.</p></div>`;
+    body = `<div class="matchlog-empty">
+      <p>No fixture for <strong>${esc(team?.name ?? "this team")}</strong> in Matchweek ${matchLogWeek}.</p>
+      <p class="admin-muted">Add the fixture in Matchweek first. Matches browses existing records; Match Logs edits club participation.</p>
+      <div class="matchlog-empty__actions">
+        <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnMatchLogOpenMwEmpty">Open Matchweek ${matchLogWeek}</button>
+      </div>
+    </div>`;
   } else if (!squad.length) {
     body = `<div class="matchlog-empty"><p>No players on this squad yet.</p></div>`;
   } else {
     const rows = squad
       .map((p) => {
-        const slot =
-          lineup.find((s) => findRosterPlayerForLineupSlot(team.id, s)?.id === p.id) || null;
+        const metaRow = rowMeta.get(p.id) || {};
         const ga = matchLogGaForPlayer(match, team.id, p.name);
-        return matchLogRowHtml(p, slot, ga);
+        return matchLogRowHtml(p, metaRow.slot || null, ga, metaRow.posMeta || {});
       })
       .join("");
+    const nonRosterSlots = lineup.filter(
+      (s) => String(s?.name || "").trim() && !findRosterPlayerForLineupSlot(team.id, s),
+    );
+    const nonRosterNote = nonRosterSlots.length
+      ? `<div class="matchlog-nonroster-note">
+          <p class="admin-muted mb-1">Historical / non-roster XI entries (${nonRosterSlots.length}) — preserved on save; not rebuilt from the current squad. Edit names in <strong>Matchweek</strong>.</p>
+          <ul class="matchlog-nonroster-list">${nonRosterSlots
+            .map(
+              (s) =>
+                `<li><span class="matchlog-num">${esc(s.number ?? "—")}</span> ${esc(stripCaptainSuffix(s.name))} <span class="admin-muted">${esc(String(s.tag || "").toUpperCase() || "—")}</span></li>`,
+            )
+            .join("")}</ul>
+        </div>`
+      : "";
     body = `
-      <div class="matchlog-fixture-meta admin-muted">
-        ${esc(side === "home" ? "Home" : "Away")} vs ${esc(opp?.name ?? "—")} · ${esc(match.matchday ?? `MW ${matchLogWeek}`)} · ${esc(match.status ?? "NS")}
-        · Goals/assists edit in <strong>Matchweek</strong>
+      ${matchLogSummaryChipsHtml({ team, week: matchLogWeek, match, side, opp, xiCount: lineup.filter((s) => String(s?.name || "").trim()).length, recordedCount, needsReview })}
+      ${navBar}
+      <div class="matchlog-toolrow">
+        <div class="mw-field mb-0 matchlog-search-field">
+          <label for="matchLogSearch">Search players</label>
+          <input id="matchLogSearch" class="mw-input" type="search" value="${esc(matchLogSearch)}" placeholder="Name or number" autocomplete="off" />
+        </div>
+        <div class="mw-field mb-0">
+          <label for="matchLogPosFilter">Position</label>
+          <div class="mw-select-wrap">
+            <select id="matchLogPosFilter" class="mw-select">${posFilterOpts}</select>
+          </div>
+        </div>
+        <div class="mw-field mb-0">
+          <label for="matchLogPartFilter">Participation</label>
+          <div class="mw-select-wrap">
+            <select id="matchLogPartFilter" class="mw-select">
+              <option value="all"${matchLogPartFilter === "all" ? " selected" : ""}>All players</option>
+              <option value="xi"${matchLogPartFilter === "xi" ? " selected" : ""}>In XI</option>
+              <option value="not-xi"${matchLogPartFilter === "not-xi" ? " selected" : ""}>Not in XI</option>
+              <option value="recorded"${matchLogPartFilter === "recorded" ? " selected" : ""}>Recorded position</option>
+              <option value="not-recorded"${matchLogPartFilter === "not-recorded" ? " selected" : ""}>Not recorded</option>
+              <option value="needs-review"${matchLogPartFilter === "needs-review" ? " selected" : ""}>Needs review</option>
+            </select>
+          </div>
+        </div>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMatchLogResetFilters">Reset filters</button>
+        <span class="matchlog-filter-count admin-muted" id="matchLogFilterCount"></span>
       </div>
+      <p class="matchlog-fixture-meta admin-muted">
+        ${esc(side === "home" ? "Home" : "Away")} vs ${esc(opp?.name ?? "—")} · ${esc(match.matchday ?? `MW ${matchLogWeek}`)} · ${esc(matchLogScoreLabel(match))}
+        · Goals/assists stay in <strong>Matchweek</strong> · Positions: Manual overrides Lineup
+      </p>
+      ${nonRosterNote}
       <div class="matchlog-table-wrap">
         <table class="matchlog-table">
           <thead>
@@ -13220,17 +14968,31 @@ function panelMatchLog() {
               <th>Min</th>
               <th>YC</th>
               <th>RC</th>
+              <th></th>
             </tr>
           </thead>
           <tbody id="matchLogBody">${rows}</tbody>
         </table>
+        <p class="matchlog-filter-empty admin-hidden" id="matchLogFilterEmpty">No players match the current filters.</p>
       </div>
-      ${matchLogSeasonTallyHtml(team, leagueFilter)}
-      <div class="matchlog-footer">
-        <button type="button" class="mw-btn-ghost" id="btnMatchLogClearXi" title="Uncheck every XI box">Clear XI</button>
-        <button type="button" class="mw-btn-ghost" id="btnMatchLogFillPos" title="Fill empty Pos from each player profile role">Fill empty Pos</button>
+      <details class="matchlog-secondary">
+        <summary>Season position tally &amp; bulk XI helpers</summary>
+        ${matchLogSeasonTallyHtml(team, leagueFilter)}
+        <div class="matchlog-footer matchlog-footer--secondary">
+          <button type="button" class="mw-btn-ghost" id="btnMatchLogClearXi" title="Uncheck every XI box">Clear XI</button>
+          <button type="button" class="mw-btn-ghost" id="btnMatchLogFillPos" title="Fill empty Pos from each player profile role">Fill empty Pos</button>
+        </div>
+      </details>
+      <div class="matchlog-footer matchlog-footer--sticky">
+        <span class="matchlog-unsaved admin-hidden" id="matchLogUnsaved" role="status">Unsaved changes</span>
         <button type="button" class="mw-btn-primary" id="btnSaveMatchLog">Save match log</button>
       </div>`;
+  }
+
+  if (match && !squad.length) {
+    body = `${matchLogSummaryChipsHtml({ team, week: matchLogWeek, match, side, opp, xiCount: 0, recordedCount: 0, needsReview: 0 })}${navBar}${body}`;
+  } else if (!match && !isWc && team) {
+    body = `${navBar}${body}`;
   }
 
   return `
@@ -13242,15 +15004,15 @@ function panelMatchLog() {
         </div>
         <div class="mw-hero__grid">
           <div class="mw-hero__copy">
-            <p class="mw-eyebrow mw-eyebrow--live">Player logs</p>
-            <h2 class="mw-heading">Match log</h2>
-            <p class="mw-lead">Per-player positions for a club matchweek. Prefills from Matchweek lineups — edit and save without re-keying.</p>
+            <p class="mw-eyebrow mw-eyebrow--live">Club participation</p>
+            <h2 class="mw-heading">Match Logs</h2>
+            <p class="mw-lead">Club-specific participation and positions for one matchweek. Uses the <strong>same match records</strong> as Matchweek — not a second history browser. Prefer Matchweek for results and goals; use Players for profile-level corrections.</p>
           </div>
           <aside class="mw-hero__aside">
             <div class="matchweek-broadcast">
               <span class="matchweek-broadcast__eyebrow">${esc(leagueName)}</span>
               <strong class="matchweek-broadcast__title">${esc(team?.name ?? "Pick a team")}</strong>
-              <span class="matchweek-broadcast__range">MW ${matchLogWeek}</span>
+              <span class="matchweek-broadcast__range">MW ${matchLogWeek}${match ? ` · ${esc(matchLogScoreLabel(match))}` : ""}</span>
             </div>
           </aside>
         </div>
@@ -13261,7 +15023,7 @@ function panelMatchLog() {
           <div class="col-12 col-md-4">${leagueSelect("leagueFilter", leagueFilter, "mw-field mw-field--league mb-0")}</div>
           <div class="col-12 col-md-4">
             <div class="mw-field mb-0">
-              <label for="matchLogTeam">Team</label>
+              <label for="matchLogTeam">Club</label>
               <div class="mw-select-wrap">
                 <select id="matchLogTeam" class="mw-select"${teams.length ? "" : " disabled"}>${teamOpts || "<option value=\"\">—</option>"}</select>
               </div>
@@ -14808,25 +16570,71 @@ function panelSettings() {
   `;
 }
 
+function panelV2Data() {
+  const s = state();
+  const players = s.players || [];
+  const teams = s.teams || [];
+  const playerIds = new Set(players.map((p) => p.id));
+  let transferItems = 0;
+  let nameOnly = 0;
+  let unresolved = 0;
+  const idCounts = new Map();
+  for (const block of s.transfers || []) {
+    for (const key of ["in", "out", "promoted", "loanReturn", "loanRecall"]) {
+      for (const row of block[key] || []) {
+        transferItems += 1;
+        const id = String(row.id || "").trim();
+        if (id) idCounts.set(id, (idCounts.get(id) || 0) + 1);
+        if (!row.playerId) nameOnly += 1;
+        else if (!playerIds.has(row.playerId)) unresolved += 1;
+      }
+    }
+  }
+  const duplicateIds = [...idCounts.values()].filter((n) => n > 1).length;
+  let staleDepth = 0;
+  let nonCanonicalCharts = 0;
+  for (const team of teams) {
+    if (!team.squadDepth) continue;
+    const roster = players.filter((p) => p.teamId === team.id);
+    staleDepth += SquadDepth.findStaleSquadDepthIds(team.squadDepth, roster).length;
+    const slots = team.squadDepth.slots || [];
+    if (slots.length && slots.length !== 10) nonCanonicalCharts += 1;
+  }
+  const legacy = FCDataStore.detectLegacyStorage?.() || { present: false };
+  return `
+    <section class="mw-card">
+      <h2>Data</h2>
+      <p class="admin-muted">SquadCentral 2.0 active records. Match-era history stays in the offline Phase 2 archive and is not loaded here.</p>
+      <ul>
+        <li>Teams: <strong>${teams.length}</strong></li>
+        <li>Players: <strong>${players.length}</strong></li>
+        <li>Transfer rows: <strong>${transferItems}</strong></li>
+        <li>Name-only transfers: <strong>${nameOnly}</strong></li>
+        <li>Unresolved transfer playerIds: <strong>${unresolved}</strong></li>
+        <li>Duplicate transfer ids: <strong>${duplicateIds}</strong> — edit and delete use player, club, date, and id together</li>
+        <li>Stale Squad Depth references: <strong>${staleDepth}</strong></li>
+        <li>Non-canonical depth charts: <strong>${nonCanonicalCharts}</strong></li>
+        <li>Legacy <code>fc_data_v1</code> present: <strong>${legacy.present ? "yes" : "no"}</strong></li>
+      </ul>
+      <p class="mw-field-note admin-muted">Historical transfers never change current squad membership. Current transfers require explicit confirmation. Duplicate ids are preserved.</p>
+    </section>
+  `;
+}
+
 function renderPanel() {
   const main = $("#adminMain");
   if (!main) return;
+  activeTab = sanitizeV2Tab(activeTab);
 
   const map = {
     overview: panelOverview,
     leagues: panelLeagues,
     stadiums: panelStadiums,
-    league: panelLeague,
     teams: panelTeams,
     squaddepth: panelSquadDepth,
     nationalduty: panelNationalDuty,
     players: panelPlayers,
-    matches: panelMatches,
-    standings: panelStandings,
-    matchlog: panelMatchLog,
-    scorers: panelScorers,
     transfers: panelTransfers,
-    historyaudit: panelHistoryAudit,
     settings: panelSettings,
   };
 
@@ -14897,13 +16705,17 @@ function bindPanelHandlers() {
       const next = btn.getAttribute("data-overview-tab");
       if (!confirmLeaveLeagueForm()) return;
       if (!confirmLeaveMatchPosWorkspace()) return;
+      if (!confirmLeaveMatchLog()) return;
+      if (!confirmLeaveNationalDuty()) return;
       leagueFormDirty = false;
+      matchLogDirty = false;
+      nationalDutyDirty = false;
       if (matchPosWorkspaceDirty()) {
         playerMatchPosDirty = false;
         clubMatchPosDirty = false;
       }
       if (next !== "players" && next !== "league") clearPhase9dContext();
-      activeTab = next;
+      activeTab = sanitizeV2Tab(next);
       renderNav();
       renderPanel();
     });
@@ -15038,7 +16850,7 @@ function bindPanelHandlers() {
       const p = overviewImportPreview;
       if (
         !confirm(
-          `Replace the current local dataset?\n\nIncoming: players ${p.players}, matches ${p.matches}, positions ${p.playerMatchPositions}, rev ${p.dataRevision}\n\nCurrent local data will be overwritten in this browser after confirmation.`,
+          `Replace the current local v2 dataset?\n\nIncoming: players ${p.players}, teams ${p.teams}, transfers ${p.transferItems ?? p.transfers}, rev ${p.dataRevision}\n\nCurrent local data will be overwritten in this browser after confirmation.`,
         )
       ) {
         return;
@@ -15097,6 +16909,7 @@ function bindPanelHandlers() {
   });
 
   $("#btnPublishFirebase")?.addEventListener("click", async () => {
+    return toast("Firebase publishing is disabled in SquadCentral 2.0 until player sharding exists.");
     if (typeof FCFirebase === "undefined" || !FCFirebase.isConfigured()) {
       return toast("Configure firebase-config.js first");
     }
@@ -15358,9 +17171,37 @@ function resolveGoalEventTeamIds(row) {
 
 function bindGoalEventDeletes() {
   document.querySelectorAll(".ge-del").forEach((btn) => {
+    if (btn.dataset.geDelBound === "1") return;
+    btn.dataset.geDelBound = "1";
     btn.addEventListener("click", () => {
       btn.closest(".ge-row")?.remove();
+      updateMwGoalScoreHint();
     });
+  });
+}
+
+function bindMwGoalKeyboardShortcuts() {
+  const editor = $("#mwMatchEditor");
+  if (!editor || editor.dataset.geKeysBound === "1") return;
+  editor.dataset.geKeysBound = "1";
+  editor.addEventListener("keydown", (e) => {
+    if (!e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!editor.contains(document.activeElement) && document.activeElement !== editor) return;
+    const key = String(e.key || "").toLowerCase();
+    if (key === "g") {
+      e.preventDefault();
+      appendGoalEventRow({}, { focus: true });
+      updateMwGoalScoreHint();
+    } else if (key === "p") {
+      e.preventDefault();
+      prepareMissingGoalRowsFromScore();
+    } else if (key === "r") {
+      e.preventDefault();
+      repeatLastGoalScorer();
+    } else if (key === "n") {
+      e.preventDefault();
+      focusNextIncompleteGoalRow();
+    }
   });
 }
 
@@ -15441,13 +17282,27 @@ function recalculateTmMatchdayDiff() {
 
 function tmGoalsForSave(goals) {
   return (goals ?? [])
-    .map((g) => ({
-      minute: Number(g.minute) || 0,
-      side: g.side === "away" ? "away" : "home",
-      scorer: String(g.scorer ?? "").trim(),
-      assist: String(g.assist ?? "").trim() || null,
-      type: g.type === "og" || g.type === "own" ? "og" : g.type || "goal",
-    }))
+    .map((g) => {
+      const assist = String(g.assist ?? "").trim() || null;
+      const assistStatus =
+        g.assistStatus ||
+        (g.type === "og" || g.type === "own"
+          ? "none"
+          : assist
+            ? "confirmed"
+            : "unavailable");
+      return {
+        minute: Number(g.minute) || 0,
+        addedTime: Number(g.addedTime) || 0,
+        minuteLabel: String(g.minuteLabel ?? "").trim() || undefined,
+        side: g.side === "away" ? "away" : "home",
+        scorer: String(g.scorer ?? "").trim(),
+        assist,
+        assistStatus,
+        type: g.type === "og" || g.type === "own" ? "og" : g.type || "goal",
+        sourceIncidentId: g.sourceIncidentId ? String(g.sourceIncidentId) : undefined,
+      };
+    })
     .filter((g) => g.scorer);
 }
 
@@ -15463,6 +17318,8 @@ function buildMatchFromTmFixture(tm, matchweek) {
     matchday: `MW ${matchweek}`,
     status: tm.score ? "FT" : "NS",
     time: tm.timeLabel || "—",
+    dateIso: tm.dateIso || "",
+    kickoffKind: tm.dateIso ? "date-only" : "",
     stadium,
     homeTeamId: tm.homeTeamId,
     awayTeamId: tm.awayTeamId,
@@ -15608,6 +17465,22 @@ function dropMwReviewItem(queueId) {
   persistMwReviewQueue();
 }
 
+function clearMwReviewQueueForLeague(leagueId = leagueFilter) {
+  const before = mwReviewQueue.length;
+  const open = mwReviewQueueId ? findMwReviewItem(mwReviewQueueId) : null;
+  mwReviewQueue = mwReviewQueue.filter((row) => row.leagueId && row.leagueId !== leagueId);
+  if (open && (!open.leagueId || open.leagueId === leagueId)) mwReviewQueueId = "";
+  persistMwReviewQueue();
+  return before - mwReviewQueue.length;
+}
+
+function skipMwReviewItem(queueId, { toastMsg = true } = {}) {
+  if (!queueId || !findMwReviewItem(queueId)) return false;
+  dropMwReviewItem(queueId);
+  if (toastMsg) toast("Skipped — discarded from review queue (nothing saved)");
+  return true;
+}
+
 function enqueueTmAddDraft(entry, matchweek, source = "tm-add", { omitGoals = false } = {}) {
   const built = buildMatchFromTmFixture(entry, matchweek);
   if (omitGoals) built.goalEvents = [];
@@ -15672,13 +17545,44 @@ function enqueueTmSyncs(entries, source, confirmReplace, opts) {
     .filter(Boolean);
 }
 
-function applySsEnrichmentToDraft(draft, enrich, { applyGoals = true, applyLineups = true } = {}) {
+function applySsKickoffToDraft(next, enrich) {
+  const kick =
+    enrich?.kickoff ||
+    (enrich?.ssEntity && typeof SofaScoreSync !== "undefined" && SofaScoreSync.kickoffFieldsFromEntity
+      ? SofaScoreSync.kickoffFieldsFromEntity(enrich.ssEntity)
+      : null);
+  if (!kick?.startTimestamp) return [];
+  const tags = [];
+  next.startTimestamp = kick.startTimestamp;
+  tags.push("kickoff");
+  if (kick.dateIso) next.dateIso = kick.dateIso;
+  if (kick.time) next.time = kick.time;
+  if (kick.kickoff) next.kickoff = kick.kickoff;
+  next.kickoffKind = "confirmed";
+  return tags;
+}
+
+function applySsEnrichmentToDraft(
+  draft,
+  enrich,
+  { applyGoals = true, applyLineups = true, mergeGoals = true } = {},
+) {
   const next = cloneMwReviewValue(draft) || {};
   const changeTags = [];
+  const componentStatus = { ...(next.fetchComponents || {}) };
   if (enrich?.eventId) {
     next.sofaScoreEventId = String(enrich.eventId);
     changeTags.push("sofaScoreEventId");
+    componentStatus.eventId = "validated";
   }
+  if (enrich?.ssAmbiguous) {
+    changeTags.push("ss-ambiguous");
+    componentStatus.eventId = "requires-review";
+  }
+  const koTags = applySsKickoffToDraft(next, enrich);
+  changeTags.push(...koTags);
+  if (koTags.length) componentStatus.kickoff = "retrieved";
+
   if (applyLineups && enrich?.lineups) {
     const { homeSide, awaySide } = pairSsSidesToHomeAway(
       enrich.lineups,
@@ -15687,29 +17591,94 @@ function applySsEnrichmentToDraft(draft, enrich, { applyGoals = true, applyLineu
     );
     const homeLineup = mapTmSideToLineupSlots(homeSide, next.homeTeamId);
     const awayLineup = mapTmSideToLineupSlots(awaySide, next.awayTeamId);
+    // Never overwrite a saved XI with an empty/failed side.
     if (homeLineup.length || awayLineup.length) {
       next.lineups = {
         home: homeLineup.length ? homeLineup : next.lineups?.home || [],
         away: awayLineup.length ? awayLineup : next.lineups?.away || [],
       };
+      const homeForm = String(homeSide?.formation || "").trim();
+      const awayForm = String(awaySide?.formation || "").trim();
       next.formation = [
-        homeSide?.formation || next.formation?.[0] || "4-2-3-1",
-        awaySide?.formation || next.formation?.[1] || "4-3-3",
+        homeForm || next.formation?.[0] || "—",
+        awayForm || next.formation?.[1] || "—",
       ];
+      next.lineupFetchMeta = {
+        home: {
+          placementConfidence: homeSide?.placementConfidence || "",
+          placementNote: homeSide?.placementNote || "",
+          validation: enrich.lineups.homeValidation || null,
+        },
+        away: {
+          placementConfidence: awaySide?.placementConfidence || "",
+          placementNote: awaySide?.placementNote || "",
+          validation: enrich.lineups.awayValidation || null,
+        },
+      };
       changeTags.push("lineups");
+      componentStatus.lineups = "retrieved";
+      if (
+        homeSide?.placementConfidence === "unresolved-role-fallback" ||
+        awaySide?.placementConfidence === "unresolved-role-fallback" ||
+        homeLineup.some((s) => s.unresolved) ||
+        awayLineup.some((s) => s.unresolved)
+      ) {
+        changeTags.push("lineup-review");
+        componentStatus.lineups = "requires-review";
+      }
+    } else {
+      componentStatus.lineups = "source-unavailable";
+    }
+  } else if (enrich?.components?.lineups === "request-failed") {
+    componentStatus.lineups = "request-failed";
+    changeTags.push("ss-error");
+  }
+
+  if (applyGoals) {
+    const incoming = tmGoalsForSave(enrich?.goalEvents || []);
+    if (!incoming.length) {
+      componentStatus.goals = enrich?.components?.goals || "source-unavailable";
+      // Preserve existing goals when fetch is empty/incomplete.
+    } else if (
+      mergeGoals &&
+      typeof SofaScoreSync !== "undefined" &&
+      SofaScoreSync.mergeGoalEventsConservative
+    ) {
+      const merged = SofaScoreSync.mergeGoalEventsConservative(next.goalEvents || [], incoming, {
+        applyConflicts: false,
+      });
+      next.goalEvents = tmGoalsForSave(merged.goalEvents);
+      next.goalFetchComparison = merged.comparison;
+      changeTags.push("goals");
+      componentStatus.goals = merged.comparison.conflicts.length ? "conflict" : "retrieved";
+      if (merged.comparison.conflicts.length || merged.comparison.onlySaved.length) {
+        changeTags.push("goals-review");
+        componentStatus.goals = "requires-review";
+      }
+      const hs = next.goalEvents.filter((g) => g.side === "home" && g.type !== "og").length;
+      const as = next.goalEvents.filter((g) => g.side === "away" && g.type !== "og").length;
+      const ogHome = next.goalEvents.filter((g) => g.side === "home" && g.type === "og").length;
+      const ogAway = next.goalEvents.filter((g) => g.side === "away" && g.type === "og").length;
+      next.score = [hs + ogAway, as + ogHome];
+      if (next.status === "NS" && next.score[0] + next.score[1] > 0) next.status = "FT";
+    } else {
+      next.goalEvents = incoming;
+      changeTags.push("goals");
+      componentStatus.goals = "retrieved";
+      const hs = next.goalEvents.filter((g) => g.side === "home" && g.type !== "og").length;
+      const as = next.goalEvents.filter((g) => g.side === "away" && g.type !== "og").length;
+      const ogHome = next.goalEvents.filter((g) => g.side === "home" && g.type === "og").length;
+      const ogAway = next.goalEvents.filter((g) => g.side === "away" && g.type === "og").length;
+      next.score = [hs + ogAway, as + ogHome];
+      if (next.status === "NS" && next.score[0] + next.score[1] > 0) next.status = "FT";
     }
   }
-  if (applyGoals && (enrich?.goalEvents ?? []).length) {
-    next.goalEvents = tmGoalsForSave(enrich.goalEvents);
-    changeTags.push("goals");
-    const hs = next.goalEvents.filter((g) => g.side === "home" && g.type !== "og").length;
-    const as = next.goalEvents.filter((g) => g.side === "away" && g.type !== "og").length;
-    const ogHome = next.goalEvents.filter((g) => g.side === "home" && g.type === "og").length;
-    const ogAway = next.goalEvents.filter((g) => g.side === "away" && g.type === "og").length;
-    next.score = [hs + ogAway, as + ogHome];
-    if (next.status === "NS" && next.score[0] + next.score[1] > 0) next.status = "FT";
+  if (enrich?.error) {
+    changeTags.push("ss-error");
+    componentStatus.fetch = "request-failed";
   }
-  return { draft: next, changeTags };
+  next.fetchComponents = componentStatus;
+  return { draft: next, changeTags, componentStatus };
 }
 
 function findMwReviewItemForMatch(matchId) {
@@ -15778,7 +17747,7 @@ function markCurrentMwReviewReviewed() {
   item.reviewed = true;
   persistMwReviewQueue();
   toast("Marked reviewed — not saved yet");
-  renderPanel();
+  refreshMatchweekPartial(["queue", "nav"]);
 }
 
 function compileMatchRecordFromParts({
@@ -15802,6 +17771,10 @@ function compileMatchRecordFromParts({
   tacticalFormations,
   entryReview,
   applyRosterAdds = false,
+  startTimestamp: startTimestampArg,
+  dateIso: dateIsoArg,
+  kickoff: kickoffArg,
+  kickoffKind: kickoffKindArg,
 }) {
   if (!home || !away) return { error: "Choose home and away teams" };
   if (home === away) return { error: "Home and away must differ" };
@@ -15834,6 +17807,10 @@ function compileMatchRecordFromParts({
     idHint ||
     `${leagueFilter}_${stageSlug}_${FCDataStore.slugify(state().teams.find((t) => t.id === home)?.name ?? "h")}_${FCDataStore.slugify(state().teams.find((t) => t.id === away)?.name ?? "a")}`;
 
+  const startTimestampRaw = startTimestampArg ?? prev?.startTimestamp ?? null;
+  const startTimestamp = Number(startTimestampRaw);
+  const dateIsoRaw = String(dateIsoArg ?? prev?.dateIso ?? "").trim();
+  const kickoffClock = String(kickoffArg ?? prev?.kickoff ?? "").trim();
   const saved = {
     id,
     leagueId: leagueFilter,
@@ -15871,6 +17848,20 @@ function compileMatchRecordFromParts({
       "",
     fbrefMatchId: fbrefMatchId || prev?.fbrefMatchId || "",
   };
+  // Reuse existing optional schema fields — no migration.
+  if (Number.isFinite(startTimestamp) && startTimestamp > 0) {
+    saved.startTimestamp = startTimestamp > 1e12 ? Math.floor(startTimestamp / 1000) : startTimestamp;
+    saved.kickoffKind = kickoffKindArg || "confirmed";
+  } else if (prev?.startTimestamp) {
+    saved.startTimestamp = prev.startTimestamp;
+    saved.kickoffKind = prev.kickoffKind || kickoffKindArg || "confirmed";
+  } else if (dateIsoRaw) {
+    saved.kickoffKind = kickoffKindArg || "date-only";
+  }
+  if (dateIsoRaw) saved.dateIso = dateIsoRaw.slice(0, 10);
+  else if (prev?.dateIso) saved.dateIso = prev.dateIso;
+  if (kickoffClock) saved.kickoff = kickoffClock;
+  else if (prev?.kickoff) saved.kickoff = prev.kickoff;
   return { saved, rosterAdded, existingByHint: Boolean(existingByHint) };
 }
 
@@ -15886,6 +17877,7 @@ function compileMatchRecordFromDom() {
         ? review.draft?.id || ""
         : $("#matchEditId")?.value || matchEditId || "";
   const prev = editId ? state().matches.find((x) => x.id === editId) : null;
+  const draftSrc = review?.draft || mwEditorDraft || prev || {};
   const pickedMw = Number($("#matchMw")?.value);
   return compileMatchRecordFromParts({
     home,
@@ -15908,6 +17900,10 @@ function compileMatchRecordFromDom() {
     tacticalFormations: readTacticalFormationsFromDom(),
     entryReview: readEntryReviewFromDom(prev?.entryReview),
     applyRosterAdds: true,
+    startTimestamp: draftSrc.startTimestamp,
+    dateIso: draftSrc.dateIso,
+    kickoff: draftSrc.kickoff,
+    kickoffKind: draftSrc.kickoffKind,
   });
 }
 
@@ -15938,6 +17934,10 @@ function compileMatchRecordFromDraft(item) {
     tacticalFormations: draft.tacticalFormations,
     entryReview: draft.entryReview,
     applyRosterAdds: false,
+    startTimestamp: draft.startTimestamp,
+    dateIso: draft.dateIso,
+    kickoff: draft.kickoff,
+    kickoffKind: draft.kickoffKind,
   });
 }
 
@@ -15971,11 +17971,28 @@ function resolveFormationForSave(formation, prev) {
 }
 
 /**
- * Upsert played match positions from named XI slots only.
+ * Upsert played match positions from named XI slots on eligible fixtures (FT/AET/PEN).
  * Empty optional XI → clear leftover lineup seeds for that side (manual rows kept).
+ * Ineligible status → clear lineup seeds for the match (manual kept).
+ * Named XI on eligible match → upsert current slots and prune obsolete lineup seeds for that side.
  */
 function seedMatchPositionsFromSavedLineups(match) {
   if (!match?.id || typeof FCDataStore.upsertPlayerMatchPositions !== "function") return 0;
+  const eligible =
+    typeof isFixtureEligibleForLineupAppearances === "function"
+      ? isFixtureEligibleForLineupAppearances(match)
+      : typeof FCDataStore.isFixtureEligibleForLineupAppearances === "function"
+        ? FCDataStore.isFixtureEligibleForLineupAppearances(match)
+        : ["FT", "AET", "PEN"].includes(String(match?.status || "").toUpperCase());
+
+  if (!eligible) {
+    if (typeof FCDataStore.clearLineupSeededPositionsForMatch === "function") {
+      const cleared = FCDataStore.clearLineupSeededPositionsForMatch(match.id);
+      return cleared ? -cleared : 0;
+    }
+    return 0;
+  }
+
   const sides = [
     [match.homeTeamId, match.lineups?.home],
     [match.awayTeamId, match.lineups?.away],
@@ -15983,6 +18000,8 @@ function seedMatchPositionsFromSavedLineups(match) {
   let cleared = 0;
   let written = 0;
   const seen = new Set();
+  const unresolved = [];
+  const duplicates = [];
   for (const [teamId, slots] of sides) {
     if (!teamId) continue;
     const named = namedLineupCount(slots);
@@ -15993,12 +18012,35 @@ function seedMatchPositionsFromSavedLineups(match) {
       continue;
     }
     const writes = [];
+    const keepIds = new Set();
     for (const slot of slots || []) {
+      const name = String(slot?.name ?? "").trim();
       const tag = String(slot?.tag ?? "").trim().toUpperCase();
-      if (!tag || !String(slot?.name ?? "").trim()) continue;
+      if (!name) continue;
+      // Uncertain / unresolved imported slots must not seed confirmed positions.
+      if (slot?.unresolved || slot?.matchConfidence === "ambiguous-name" || slot?.matchConfidence === "name-number-conflict") {
+        unresolved.push(`${name} (identity)`);
+        continue;
+      }
+      if (slot?.placementConfidence === "unresolved-role-fallback") {
+        unresolved.push(`${name} (placement)`);
+        continue;
+      }
+      if (!tag) {
+        unresolved.push(`${name} (missing position)`);
+        continue;
+      }
       const player = findRosterPlayerForLineupSlot(teamId, slot);
-      if (!player?.id || seen.has(player.id)) continue;
+      if (!player?.id) {
+        unresolved.push(name);
+        continue;
+      }
+      if (seen.has(player.id) || keepIds.has(player.id)) {
+        duplicates.push(name);
+        continue;
+      }
       seen.add(player.id);
+      keepIds.add(player.id);
       writes.push({
         playerId: player.id,
         matchId: match.id,
@@ -16011,14 +18053,422 @@ function seedMatchPositionsFromSavedLineups(match) {
       });
     }
     if (writes.length) written += FCDataStore.upsertPlayerMatchPositions(writes);
+    if (typeof FCDataStore.pruneLineupSeededPositionsForMatchSide === "function") {
+      cleared += FCDataStore.pruneLineupSeededPositionsForMatchSide(match.id, teamId, keepIds);
+    }
   }
+  seedMatchPositionsFromSavedLineups.lastReport = {
+    matchId: match.id,
+    written,
+    cleared,
+    unresolved: unresolved.slice(0, 8),
+    duplicates: duplicates.slice(0, 8),
+  };
   return written || (cleared ? -cleared : 0);
 }
 
-function saveCurrentMwMatch() {
+function listVisibleMwFixtures() {
+  const meta = FCDataStore.getLeagueMeta(leagueFilter);
+  const mw = meta.matchweek ?? 36;
+  const list = listMatchweekPanelMatches(leagueFilter, mw, mwClubFilter);
+  const teamNames = mwTeamNameLookup();
+  return list.filter((m) => matchPassesMwListFilters(m, teamNames));
+}
+
+function mwEditorDirtySnapshot(draft) {
+  if (!draft) return "";
+  try {
+    return JSON.stringify({
+      time: draft.time || "",
+      stadium: draft.stadium || "",
+      homeTeamId: draft.homeTeamId || "",
+      awayTeamId: draft.awayTeamId || "",
+      score: draft.score || [0, 0],
+      status: draft.status || "NS",
+      matchday: draft.matchday || "",
+      goalEvents: draft.goalEvents || [],
+      tmMatchId: draft.tmMatchId || "",
+      sofaScoreEventId: draft.sofaScoreEventId || "",
+      entryReview: draft.entryReview || null,
+    });
+  } catch {
+    return "";
+  }
+}
+
+function mwEditorIsDirty() {
+  if (!isMwEditorOpen()) return false;
+  const live = readMwEditorDraft();
+  if (!live) return false;
+  const review = currentMwReviewItem();
+  const baseline = review?.draft
+    ? review.draft
+    : matchEditId
+      ? state().matches.find((m) => m.id === matchEditId)
+      : mwEditorDraft;
+  if (!baseline) {
+    return (
+      Number(live.score?.[0] || 0) + Number(live.score?.[1] || 0) > 0 ||
+      (live.goalEvents || []).some((g) => String(g?.scorer || "").trim()) ||
+      Boolean(String(live.time || "").trim())
+    );
+  }
+  return mwEditorDirtySnapshot(live) !== mwEditorDirtySnapshot(baseline);
+}
+
+function confirmLeaveMwEditorIfDirty(message) {
+  if (!mwEditorIsDirty()) return true;
+  return confirm(
+    message ||
+      "This fixture has unsaved changes.\n\nLeave without saving? Unsaved edits will be discarded.",
+  );
+}
+
+function currentMwFixtureNavIndex(list) {
+  const rows = list || listVisibleMwFixtures();
+  if (!rows.length) return -1;
+  const review = currentMwReviewItem();
+  const id =
+    (review?.mode === "update" ? review.existingId || review.draft?.id : "") ||
+    matchEditId ||
+    "";
+  if (!id) return -1;
+  return rows.findIndex((m) => m.id === id);
+}
+
+function mwFixtureNavHtml() {
+  if (mwCreatingFixture && !matchEditId && !currentMwReviewItem()) {
+    return `<div class="mw-fixture-nav" id="mwFixtureNav" role="navigation" aria-label="Fixture navigation">
+      <span class="mw-fixture-nav__pos admin-muted">New fixture</span>
+      <div class="mw-fixture-nav__btns">
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwNavPrev" disabled>Previous</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwNavNext" disabled>Next</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwNavNextIncomplete" disabled>Next incomplete</button>
+      </div>
+    </div>`;
+  }
+  const rows = listVisibleMwFixtures();
+  const idx = currentMwFixtureNavIndex(rows);
+  const posLabel =
+    idx >= 0 ? `Match ${idx + 1} of ${rows.length}` : rows.length ? `Match — of ${rows.length}` : "No fixtures in list";
+  const hasPrev = idx > 0;
+  const hasNext = idx >= 0 && idx < rows.length - 1;
+  const hasIncomplete = rows.some((m, i) => i !== idx && mwFixtureNeedsAttention(m));
+  return `<div class="mw-fixture-nav" id="mwFixtureNav" role="navigation" aria-label="Fixture navigation">
+    <span class="mw-fixture-nav__pos">${esc(posLabel)}</span>
+    <div class="mw-fixture-nav__btns">
+      <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwNavPrev"${hasPrev ? "" : " disabled"}>Previous</button>
+      <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwNavNext"${hasNext ? "" : " disabled"}>Next</button>
+      <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwNavNextIncomplete"${hasIncomplete ? "" : " disabled"} title="Jump to the next fixture that needs attention">Next incomplete</button>
+    </div>
+  </div>`;
+}
+
+function openMwFixtureById(id, { force = false } = {}) {
+  if (!id) return false;
+  if (!force && !confirmLeaveMwEditorIfDirty()) return false;
+  leaveMwReviewEditor({ persist: false });
+  mwCreatingFixture = false;
+  matchEditId = id;
+  mwGoalRecentPlayers = [];
+  stageMwEditorDraft(null);
+  renderPanel();
+  $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  return true;
+}
+
+function navigateMwFixture(direction) {
+  const rows = listVisibleMwFixtures();
+  if (!rows.length) return toast("No fixtures in the current list");
+  const idx = currentMwFixtureNavIndex(rows);
+  let nextIdx = -1;
+  if (direction === "prev") nextIdx = idx > 0 ? idx - 1 : -1;
+  else if (direction === "next") nextIdx = idx >= 0 && idx < rows.length - 1 ? idx + 1 : -1;
+  else if (direction === "incomplete") {
+    const start = idx < 0 ? -1 : idx;
+    for (let step = 1; step <= rows.length; step++) {
+      const i = (start + step) % rows.length;
+      if (i === idx) continue;
+      if (mwFixtureNeedsAttention(rows[i])) {
+        nextIdx = i;
+        break;
+      }
+    }
+  }
+  if (nextIdx < 0 || !rows[nextIdx]) {
+    return toast(direction === "incomplete" ? "No incomplete fixtures in this list" : "No fixture in that direction");
+  }
+  openMwFixtureById(rows[nextIdx].id);
+}
+
+function collectMwListContext() {
+  const meta = FCDataStore.getLeagueMeta(leagueFilter);
+  const mw = meta.matchweek ?? 36;
+  const isWc = typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter);
+  const teams = teamsForLeague(leagueFilter);
+  const list = listMatchweekPanelMatches(leagueFilter, mw, mwClubFilter);
+  const clubList = list.filter(matchPassesClubFilter);
+  const verifiedN = clubList.filter((m) => normalizeEntryReview(m.entryReview).status === "done").length;
+  const stats = { ...matchweekStats(clubList), verified: verifiedN };
+  return { meta, mw, isWc, teams, list, clubList, stats };
+}
+
+function refreshMatchweekPartial(parts = ["stats", "queue", "fixtures", "nav", "importStatus"]) {
+  if (activeTab !== "league") {
+    renderPanel();
+    return;
+  }
+  const want = new Set(parts);
+  mwRenderMetrics.partial += 1;
+  mwRenderMetrics.lastPartialParts = [...want];
+  const scrollY = window.scrollY;
+  const ctx = collectMwListContext();
+
+  if (want.has("stats")) {
+    const host = $("#mwDashboardStats");
+    if (host) {
+      const wrap = document.createElement("div");
+      wrap.innerHTML = matchweekStatChipsHtml(ctx.stats, ctx.isWc);
+      const next = wrap.firstElementChild;
+      if (next) host.replaceWith(next);
+      document.querySelectorAll("[data-mw-status-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          persistMwEditorDraftFromDom();
+          const nextFilter = btn.getAttribute("data-mw-status-filter") || "all";
+          mwStatusFilter =
+            mwStatusFilter === nextFilter && btn.closest(".matchweek-stat-row") ? "all" : nextFilter;
+          mwLineupPage = 1;
+          refreshMatchweekPartial(["stats", "fixtures", "nav"]);
+          document.querySelector(".matchweek-fixtures-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      });
+    }
+  }
+
+  if (want.has("queue")) {
+    const mount = $("#mwReviewQueueMount");
+    if (mount) {
+      mount.innerHTML = mwReviewQueueHtml();
+      bindMwReviewQueueHandlers();
+    }
+  }
+
+  if (want.has("fixtures")) {
+    const mount = $("#mwFixtureListMount");
+    if (mount) {
+      mount.innerHTML = renderFixtureCards(ctx.list);
+      bindMwFixtureListHandlers();
+      bindMatchweekWorkspace();
+      bindFixtureCardDrag();
+    }
+  }
+
+  if (want.has("nav")) {
+    const nav = $("#mwFixtureNav");
+    if (nav) {
+      const wrap = document.createElement("div");
+      wrap.innerHTML = mwFixtureNavHtml();
+      const next = wrap.firstElementChild;
+      if (next) {
+        nav.replaceWith(next);
+        bindMwFixtureNavHandlers();
+      }
+    }
+  }
+
+  if (want.has("importStatus")) {
+    const status = $("#matchweekTmSyncStatus");
+    if (status) status.innerHTML = tmMatchdaySyncStatusHtml(ctx.mw);
+  }
+
+  if (want.has("import")) {
+    const card = $("#mwImportCard");
+    if (card) {
+      card.innerHTML = `<div class="mw-card__stripe" aria-hidden="true"></div>${tmMatchdaySyncPanelHtml(ctx.mw)}`;
+      bindTmMatchdaySync();
+      bindMwImportWorkspaceToggle();
+    }
+  }
+
+  window.scrollTo(0, scrollY);
+}
+
+function bindMwReviewQueueHandlers() {
+  document.querySelectorAll("[data-mw-review-open]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openMwReviewItem(btn.getAttribute("data-mw-review-open") || "");
+    });
+  });
+  document.querySelectorAll("[data-mw-review-skip]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-mw-review-skip") || "";
+      if (!id) return;
+      if (!confirm("Skip this fetched match?\n\nIt will leave the review queue unsaved. Existing fixtures are unchanged.")) return;
+      skipMwReviewItem(id);
+      refreshMatchweekPartial(["queue", "stats", "fixtures", "nav"]);
+    });
+  });
+  document.querySelectorAll("[data-mw-review-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mwReviewQueueFilter = btn.getAttribute("data-mw-review-filter") || "all";
+      refreshMatchweekPartial(["queue"]);
+    });
+  });
+  $("#btnMwReviewPrev")?.addEventListener("click", () => navigateMwReviewQueue("prev"));
+  $("#btnMwReviewNext")?.addEventListener("click", () => navigateMwReviewQueue("next"));
+  $("#btnClearMwReviewQueue")?.addEventListener("click", () => {
+    const n = mwReviewQueueForLeague().length;
+    if (!n) return;
+    if (
+      !confirm(
+        `Clear review queue (${n} match${n === 1 ? "" : "es"})?\n\nAll fetched rows for this league are discarded. Nothing is saved. Existing fixtures stay as they are.`,
+      )
+    ) {
+      return;
+    }
+    const removed = clearMwReviewQueueForLeague();
+    toast(removed ? `Cleared ${removed} queued match${removed === 1 ? "" : "es"}` : "Queue already empty");
+    refreshMatchweekPartial(["queue", "stats", "nav"]);
+  });
+  $("#btnMarkAllReviewedMw")?.addEventListener("click", markAllMwReviewReviewed);
+  $("#btnSaveAllReviewedMw")?.addEventListener("click", saveAllReviewedMwMatches);
+}
+
+function bindMwFixtureToolbarHandlers(root = document) {
+  const scope = root instanceof Element ? root : document;
+  scope.querySelectorAll("[data-mw-fixtures-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      persistMwEditorDraftFromDom();
+      const view = btn.getAttribute("data-mw-fixtures-view") || "matches";
+      mwFixturesView = view === "workspace" ? "workspace" : view === "lineups" ? "lineups" : "matches";
+      if (mwFixturesView === "lineups") mwLineupPage = 1;
+      renderPanel();
+    });
+  });
+  scope.querySelector("#mwClubFilter")?.addEventListener("change", () => {
+    persistMwEditorDraftFromDom();
+    mwClubFilter = scope.querySelector("#mwClubFilter")?.value || "";
+    mwLineupPage = 1;
+    renderPanel();
+  });
+  scope.querySelectorAll("[data-mw-entry-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      persistMwEditorDraftFromDom();
+      mwEntryReviewFilter = btn.getAttribute("data-mw-entry-filter") || "all";
+      mwLineupPage = 1;
+      refreshMatchweekPartial(["fixtures", "nav", "stats"]);
+    });
+  });
+  const search = scope.querySelector("#mwFixtureSearch");
+  search?.addEventListener("input", () => {
+    mwFixtureSearch = search.value || "";
+  });
+  search?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      persistMwEditorDraftFromDom();
+      mwFixtureSearch = search.value || "";
+      refreshMatchweekPartial(["fixtures", "nav"]);
+      search.focus();
+    }
+  });
+  search?.addEventListener("change", () => {
+    persistMwEditorDraftFromDom();
+    mwFixtureSearch = search.value || "";
+    refreshMatchweekPartial(["fixtures", "nav"]);
+  });
+}
+
+function bindMwFixtureListHandlers() {
+  const mount = $("#mwFixtureListMount") || document;
+  mount.querySelector("#btnMwAutoSortFixtures")?.addEventListener("click", () => {
+    autoSortSelectedMatchweekFixtures();
+  });
+  mount.querySelectorAll("[data-edit-mw-match]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!confirmLeaveMwEditorIfDirty()) return;
+      leaveMwReviewEditor({ persist: false });
+      mwCreatingFixture = false;
+      matchEditId = btn.getAttribute("data-edit-mw-match") || "";
+      stageMwEditorDraft(null);
+      renderPanel();
+      $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+  mount.querySelectorAll("[data-del-mw-match]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!confirm("Remove this fixture?")) return;
+      const id = btn.getAttribute("data-del-mw-match");
+      FCDataStore.removeMatch(id);
+      if (matchEditId === id) matchEditId = "";
+      syncToAppArrays();
+      toast("Fixture removed");
+      renderPanel();
+    });
+  });
+  mount.querySelectorAll("[data-record-pos-match]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const matchId = btn.getAttribute("data-record-pos-match") || "";
+      const side = btn.getAttribute("data-record-pos-side") === "away" ? "away" : "home";
+      if (!matchId) return;
+      navigateMatchweekToPlayersPositions(matchId, side);
+    });
+  });
+  mount.querySelector("#btnNewMwMatchEmpty")?.addEventListener("click", () => {
+    if (!confirmLeaveMwEditorIfDirty()) return;
+    leaveMwReviewEditor({ persist: true });
+    matchEditId = "";
+    mwCreatingFixture = true;
+    stageMwEditorDraft(null);
+    renderPanel();
+    $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  bindMwFixtureToolbarHandlers(mount);
+}
+
+function bindMwFixtureNavHandlers() {
+  $("#btnMwNavPrev")?.addEventListener("click", () => navigateMwFixture("prev"));
+  $("#btnMwNavNext")?.addEventListener("click", () => navigateMwFixture("next"));
+  $("#btnMwNavNextIncomplete")?.addEventListener("click", () => navigateMwFixture("incomplete"));
+}
+
+function bindMwImportWorkspaceToggle() {
+  const details = $("#matchweekTmSync");
+  details?.addEventListener("toggle", () => {
+    mwImportWorkspaceOpen = Boolean(details.open);
+    const btn = $("#btnToggleMwImport");
+    if (btn) btn.textContent = mwImportWorkspaceOpen ? "Hide import" : "Import data";
+  });
+  $("#btnToggleMwImport")?.addEventListener("click", () => {
+    const el = $("#matchweekTmSync");
+    if (!el) return;
+    el.open = !el.open;
+    mwImportWorkspaceOpen = el.open;
+    const btn = $("#btnToggleMwImport");
+    if (btn) btn.textContent = mwImportWorkspaceOpen ? "Hide import" : "Import data";
+    if (el.open) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+  $("#btnFocusMwReview")?.addEventListener("click", () => {
+    const q = $("#mwReviewQueue");
+    if (q) q.scrollIntoView({ behavior: "smooth", block: "start" });
+    else toast("Review queue is empty");
+  });
+}
+
+/**
+ * @returns {{ ok: boolean, saved?: object, error?: string }}
+ */
+function saveCurrentMwMatchCore() {
   const compiled = compileMatchRecordFromDom();
-  if (compiled.error) return alert(compiled.error);
-  FCDataStore.upsertMatch(compiled.saved);
+  if (compiled.error) {
+    alert(compiled.error);
+    return { ok: false, error: compiled.error };
+  }
+  const upsertResult = FCDataStore.upsertMatch(compiled.saved);
+  if (upsertResult && upsertResult.ok === false) {
+    toast(upsertResult?.error?.message || "Could not save match — changes not persisted");
+    return { ok: false, error: "save_failed" };
+  }
   const posN = seedMatchPositionsFromSavedLineups(compiled.saved);
   const queueId = currentMwReviewItem()?.queueId || "";
   if (queueId) dropMwReviewItem(queueId);
@@ -16033,8 +18483,44 @@ function saveCurrentMwMatch() {
   }
   if (posN > 0) parts.push(`${posN} match position${posN === 1 ? "" : "s"} seeded`);
   if (posN < 0) parts.push(`${-posN} stale lineup position${-posN === 1 ? "" : "s"} cleared`);
+  const report = seedMatchPositionsFromSavedLineups.lastReport;
+  if (report?.unresolved?.length) {
+    parts.push(`${report.unresolved.length} unresolved XI name${report.unresolved.length === 1 ? "" : "s"}`);
+  }
+  if (report?.duplicates?.length) {
+    parts.push(`${report.duplicates.length} duplicate XI skip${report.duplicates.length === 1 ? "" : "s"}`);
+  }
   toast(parts.length ? `Match saved · ${parts.join(" · ")}` : "Match saved");
+  return { ok: true, saved: compiled.saved };
+}
+
+function saveCurrentMwMatch() {
+  const result = saveCurrentMwMatchCore();
+  if (!result.ok) return;
+  if (isMwEditorOpen()) {
+    refreshMatchweekPartial(["stats", "queue", "fixtures", "nav", "importStatus"]);
+    return;
+  }
   renderPanel();
+}
+
+function saveCurrentMwMatchAndNext() {
+  const result = saveCurrentMwMatchCore();
+  if (!result.ok) return;
+  const rows = listVisibleMwFixtures();
+  const idx = rows.findIndex((m) => m.id === result.saved.id);
+  const next = idx >= 0 && idx < rows.length - 1 ? rows[idx + 1] : null;
+  if (!next) {
+    refreshMatchweekPartial(["stats", "queue", "fixtures", "nav", "importStatus"]);
+    toast("Saved — no next fixture in this list");
+    return;
+  }
+  leaveMwReviewEditor({ persist: false });
+  mwCreatingFixture = false;
+  matchEditId = next.id;
+  stageMwEditorDraft(null);
+  renderPanel();
+  $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function saveAllReviewedMwMatches() {
@@ -16053,7 +18539,11 @@ function saveAllReviewedMwMatches() {
       toast(compiled.error);
       continue;
     }
-    FCDataStore.upsertMatch(compiled.saved);
+    const upsertResult = FCDataStore.upsertMatch(compiled.saved);
+    if (upsertResult && upsertResult.ok === false) {
+      toast(upsertResult?.error?.message || `Could not save ${compiled.saved?.id || "match"}`);
+      continue;
+    }
     seedMatchPositionsFromSavedLineups(compiled.saved);
     dropMwReviewItem(item.queueId);
     savedN += 1;
@@ -16103,12 +18593,68 @@ function mwReviewChangeTagsHtml(changes, opts = {}) {
     .join("")}</span>`;
 }
 
+function mwReviewRowAttentionKind(row) {
+  const changes = row.changes || [];
+  const draft = row.draft || {};
+  const material = changes.some((c) =>
+    ["score", "status", "goals", "goalscorers", "assists", "fixture", "new", "ss-error", "time"].includes(c),
+  );
+  const attention = mwFixtureNeedsAttention(draft);
+  const unmatched = (draft.goalEvents || []).some((g) => {
+    const name = String(g?.scorer || "").trim();
+    if (!name) return false;
+    const side = g.side === "away" ? "away" : "home";
+    const teamId = side === "away" ? draft.awayTeamId : draft.homeTeamId;
+    return !rosterHasPlayerName(teamId, name);
+  });
+  const conflict =
+    row.mode === "update" &&
+    Boolean(row.localSnapshot) &&
+    (localHasGoalEvents(row.localSnapshot) || localHasNamedLineup(row.localSnapshot)) &&
+    material;
+  if (row.mode === "create" || changes.includes("new") || changes.includes("fixture")) return "new";
+  if (changes.includes("ss-error") || unmatched || attention || conflict) return "attention";
+  if (!material && row.mode === "update") return "unchanged";
+  return "changed";
+}
+
+function mwReviewQueueSortedRows() {
+  const rows = mwReviewQueueForLeague().map((row) => ({
+    row,
+    kind: mwReviewRowAttentionKind(row),
+  }));
+  const rank = { attention: 0, new: 1, changed: 2, unchanged: 3 };
+  rows.sort((a, b) => {
+    const ra = rank[a.kind] ?? 9;
+    const rb = rank[b.kind] ?? 9;
+    if (ra !== rb) return ra - rb;
+    if (Boolean(a.row.reviewed) !== Boolean(b.row.reviewed)) return a.row.reviewed ? 1 : -1;
+    return 0;
+  });
+  return rows;
+}
+
 function mwReviewQueueHtml() {
-  const rows = mwReviewQueueForLeague();
-  if (!rows.length) return "";
-  const reviewedN = rows.filter((r) => r.reviewed).length;
-  const items = rows
-    .map((row) => {
+  const all = mwReviewQueueSortedRows();
+  if (!all.length) return "";
+  const filter = mwReviewQueueFilter || "all";
+  const filtered = all.filter(({ kind }) => {
+    if (filter === "attention") return kind === "attention" || kind === "new";
+    if (filter === "unchanged") return kind === "unchanged";
+    if (filter === "changed") return kind === "changed" || kind === "new" || kind === "attention";
+    return true;
+  });
+  const reviewedN = all.filter(({ row }) => row.reviewed).length;
+  const attentionN = all.filter(({ kind }) => kind === "attention" || kind === "new").length;
+  const unchangedN = all.filter(({ kind }) => kind === "unchanged").length;
+  const kindLabel = (kind) => {
+    if (kind === "new") return "New";
+    if (kind === "attention") return "Needs review";
+    if (kind === "unchanged") return "Unchanged";
+    return "Changed";
+  };
+  const items = filtered
+    .map(({ row, kind }) => {
       const d = row.draft || {};
       const home = state().teams.find((t) => t.id === d.homeTeamId)?.name || "Home";
       const away = state().teams.find((t) => t.id === d.awayTeamId)?.name || "Away";
@@ -16123,29 +18669,74 @@ function mwReviewQueueHtml() {
         local: row.localSnapshot,
         tm: row.draft,
       });
-      return `<li class="mw-review-queue__item${active}${row.mode === "update" ? " is-update" : " is-new"}">
+      return `<li class="mw-review-queue__item${active}${row.mode === "update" ? " is-update" : " is-new"} is-${esc(kind)}" data-mw-review-kind="${esc(kind)}">
         <div class="mw-review-queue__copy">
           <strong>${esc(home)} vs ${esc(away)}</strong>
-          <span class="mw-review-queue__meta">${esc(mwLabel)} · ${esc(score)} · ${esc(modeLabel)} · ${esc(revLabel)}${goalsN ? ` · ${goalsN} goals` : ""}${xiN ? ` · XI ${xiN}` : ""}</span>
+          <span class="mw-review-queue__meta">${esc(mwLabel)} · ${esc(score)} · ${esc(modeLabel)} · ${esc(revLabel)} · ${esc(kindLabel(kind))}${goalsN ? ` · ${goalsN} goals` : ""}${xiN ? ` · XI ${xiN}` : ""}</span>
           ${changeTags}
         </div>
-        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-mw-review-open="${esc(row.queueId)}">Open</button>
+        <div class="mw-review-queue__item-actions">
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-mw-review-open="${esc(row.queueId)}">Open</button>
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-mw-review-skip="${esc(row.queueId)}" title="Discard this fetched row without saving">Skip</button>
+        </div>
       </li>`;
     })
+    .join("");
+  const filterBtns = [
+    ["all", `All (${all.length})`],
+    ["attention", `Needs review (${attentionN})`],
+    ["changed", "Changed"],
+    ["unchanged", `Unchanged (${unchangedN})`],
+  ]
+    .map(
+      ([id, label]) =>
+        `<button type="button" class="mw-btn-ghost mw-btn-ghost--sm${filter === id ? " is-active" : ""}" data-mw-review-filter="${id}">${esc(label)}</button>`,
+    )
     .join("");
   return `<div class="mw-review-queue" id="mwReviewQueue">
     <div class="mw-review-queue__head">
       <div>
         <h4 class="mw-review-queue__title">Review queue</h4>
-        <p class="mw-review-queue__hint admin-muted">Fetched matches stay here until you save. ${reviewedN} of ${rows.length} marked reviewed.</p>
+        <p class="mw-review-queue__hint admin-muted">Fetched matches stay here until you save. ${reviewedN} of ${all.length} marked reviewed · ${attentionN} need attention. Sorted with review priorities first. Unchanged items stay available but are de-emphasised.</p>
       </div>
       <div class="mw-review-queue__actions">
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwReviewPrev" title="Previous queue item">Prev</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMwReviewNext" title="Next queue item needing review">Next</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnClearMwReviewQueue" title="Discard every fetched row for this league without saving">Clear queue</button>
         <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnMarkAllReviewedMw">Mark all reviewed</button>
         <button type="button" class="mw-btn-primary mw-btn-primary--sm" id="btnSaveAllReviewedMw"${reviewedN ? "" : " disabled"}>Save All Reviewed</button>
       </div>
     </div>
-    <ul class="mw-review-queue__list">${items}</ul>
+    <div class="mw-review-queue__filters" role="group" aria-label="Review queue filter">${filterBtns}</div>
+    <ul class="mw-review-queue__list">${items || `<li class="mw-review-queue__empty admin-muted">No items in this filter.</li>`}</ul>
   </div>`;
+}
+
+function navigateMwReviewQueue(direction) {
+  const rows = mwReviewQueueSortedRows().filter(({ kind }) => {
+    if (mwReviewQueueFilter === "attention") return kind === "attention" || kind === "new";
+    if (mwReviewQueueFilter === "unchanged") return kind === "unchanged";
+    if (mwReviewQueueFilter === "changed") return kind !== "unchanged";
+    return true;
+  });
+  if (!rows.length) return toast("Review queue is empty");
+  const idx = rows.findIndex(({ row }) => row.queueId === mwReviewQueueId);
+  let next = -1;
+  if (direction === "prev") next = idx > 0 ? idx - 1 : -1;
+  else {
+    const start = idx < 0 ? -1 : idx;
+    for (let step = 1; step <= rows.length; step++) {
+      const i = (start + step) % rows.length;
+      if (i === idx) continue;
+      const preferAttention = direction === "next";
+      if (!preferAttention || rows[i].kind !== "unchanged" || rows.every((r) => r.kind === "unchanged")) {
+        next = i;
+        break;
+      }
+    }
+  }
+  if (next < 0) return toast("No queue item in that direction");
+  openMwReviewItem(rows[next].row.queueId);
 }
 
 function mwReviewBannerHtml(item) {
@@ -16183,7 +18774,7 @@ function maybeUpdateMatchweekDateRangeFromTm() {
   FCDataStore.setLeagueMeta(leagueFilter, { ...meta, dateRange: range });
 }
 
-async function refreshTransfermarktMatchday() {
+async function refreshTransfermarktMatchday(opts = {}) {
   if (typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter)) {
     return toast("World Cup fixtures are managed manually");
   }
@@ -16205,11 +18796,7 @@ async function refreshTransfermarktMatchday() {
   }
   tmMatchdaySeason = season;
 
-  const btn = $("#btnTmMatchdayRefresh");
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "Comparing…";
-  }
+  if (!beginMwImportBusy("Comparing…")) return;
   try {
     const mwTag = `MW ${matchweek}`;
     const localMatches =
@@ -16222,13 +18809,20 @@ async function refreshTransfermarktMatchday() {
       stadium: t.stadium,
       clubId: TransfermarktTeams.clubIdForTeam(t),
     }));
-    const result = await TransfermarktSync.fetchAndCompareMatchday({
-      localMatches,
-      teams,
-      compId,
-      season,
-      matchday: matchweek,
-    });
+    const forceRefresh = Boolean(opts.force);
+    let result = forceRefresh ? null : getCachedTmCompare(leagueFilter, season, matchweek);
+    if (result) {
+      setMatchweekTmSyncStatusText(`MW ${matchweek}: using recent Transfermarkt compare cache (Shift+click to refresh)`);
+    } else {
+      result = await TransfermarktSync.fetchAndCompareMatchday({
+        localMatches,
+        teams,
+        compId,
+        season,
+        matchday: matchweek,
+      });
+      setCachedTmCompare(leagueFilter, season, matchweek, result);
+    }
     tmMatchdaySyncState = {
       ...result,
       leagueId: leagueFilter,
@@ -16244,6 +18838,7 @@ async function refreshTransfermarktMatchday() {
         ? `Transfermarkt: ${diff.toAdd.length} to add · ${diff.toUpdate.length} to sync · ${diff.toRemove.length} to remove`
         : "Matchweek matches Transfermarkt",
     );
+    mwImportWorkspaceOpen = true;
     renderPanel();
   } catch (err) {
     console.error(err);
@@ -16254,11 +18849,7 @@ async function refreshTransfermarktMatchday() {
       toast(msg.slice(0, 180));
     }
   } finally {
-    if (btn) {
-      const ready = tmSyncLocalProxyReady() && Boolean(resolveTmCompetitionId(leagueFilter));
-      btn.disabled = !ready;
-      btn.textContent = "Compare with Transfermarkt";
-    }
+    endMwImportBusy();
   }
 }
 
@@ -16294,18 +18885,23 @@ async function importTransfermarktMatchweekRange() {
   const weeks = to - from + 1;
   if (
     !confirm(
-      `Import matchweeks ${from}â€“${to} (${weeks} week${weeks === 1 ? "" : "s"}) from Transfermarkt?\n\nMatches will be queued for review. Nothing is saved until you Save Match or Save All Reviewed.`,
+      `Import matchweeks ${from}–${to} (${weeks} week${weeks === 1 ? "" : "s"})?\n\nTransfermarkt: fixtures + scores\nSofaScore: goals, assists, kickoff (MYT), starting XIs when available\n\nQueued for review — nothing saved until Save Match / Save All Reviewed.`,
     )
   ) {
     return;
   }
+  const resultsOnly = confirm(
+    `Results-only for MW ${from}–${to}?\n\nOK = skip Sofascore XIs (faster).\nCancel = include XIs by default.`,
+  );
+  const wantSsLineups = !resultsOnly;
 
-  const btn = $("#btnTmMatchdayImportRange");
-  const compareBtn = $("#btnTmMatchdayRefresh");
-  if (compareBtn) compareBtn.disabled = true;
+  if (!beginMwImportBusy(`Queue MW ${from}/${to}…`)) return;
   let added = 0;
   let synced = 0;
   let failed = 0;
+  let ssGoals = 0;
+  let ssLineups = 0;
+  let ssFailed = 0;
   const teams = teamsForLeague(leagueFilter).map((t) => ({
     id: t.id,
     name: t.name,
@@ -16315,67 +18911,527 @@ async function importTransfermarktMatchweekRange() {
 
   try {
     for (let mw = from; mw <= to; mw++) {
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = `Importing MW ${mw}/${to}â€¦`;
-      }
+      setMwImportButtonsBusy(true, `Queue MW ${mw}/${to}…`, true);
       try {
-        const mwTag = `MW ${mw}`;
-        const localMatches =
-          typeof filterMatchesForLeagueWeek === "function"
-            ? filterMatchesForLeagueWeek(state().matches, leagueFilter, mw)
-            : state().matches.filter(
-                (m) => m.leagueId === leagueFilter && (m.matchday === mwTag || !m.matchday),
-              );
-        const result = await TransfermarktSync.fetchAndCompareMatchday({
-          localMatches,
-          teams,
-          compId,
-          season,
-          matchday: mw,
-        });
-        tmMatchdaySyncState = {
-          ...result,
-          leagueId: leagueFilter,
+        const summary = await catchUpOneMatchweekResultsAndGoals({
           matchweek: mw,
           season,
-          ignoredAdd: new Set(),
-          ignoredUpdate: new Set(),
-          ignoredRemove: new Set(),
-        };
-        const queuedAdds = enqueueTmAdds(result.diff?.toAdd ?? [], mw, "tm-import");
-        const queuedSyncs = enqueueTmSyncs(result.diff?.toUpdate ?? [], "tm-import", false);
-        added += queuedAdds.length;
-        synced += queuedSyncs.length;
+          compId,
+          persistMode: "queue",
+          lineups: wantSsLineups,
+        });
+        if (!summary.empty) {
+          added += summary.queued || 0;
+          ssGoals += summary.goalsApplied || 0;
+          ssLineups += summary.xiApplied || 0;
+          ssFailed += summary.ssFailed || 0;
+        }
+        // Also surface TM-only adds that catch-up already queued via drafts.
+        synced += summary.ssIds || 0;
       } catch (err) {
         console.error(`MW ${mw}`, err);
         failed += 1;
       }
+      if (mwCatchUpCancelRequested) break;
       await new Promise((r) => setTimeout(r, 180));
     }
     toast(
       [
         `Queued MW ${from}–${to} for review`,
-        `+${added} new`,
-        `${synced} updates`,
-        failed ? `${failed} failed` : null,
+        `fixtures ${added}`,
+        ssGoals ? `goals ${ssGoals}` : null,
+        wantSsLineups ? `XI ${ssLineups}` : "XI skipped",
+        ssFailed ? `${ssFailed} SS errors` : null,
+        failed ? `${failed} weeks failed` : null,
         "nothing saved yet",
       ]
         .filter(Boolean)
         .join(" · "),
     );
+    mwImportWorkspaceOpen = true;
     renderPanel();
   } finally {
-    if (btn) {
-      const ready = tmSyncLocalProxyReady() && Boolean(resolveTmCompetitionId(leagueFilter));
-      btn.disabled = !ready;
-      btn.textContent = "Import MW range";
+    endMwImportBusy();
+  }
+}
+
+function buildCatchUpDryRunLocal(from, to) {
+  const weeks = [];
+  let localFixtures = 0;
+  let finished = 0;
+  let needsAttention = 0;
+  let dataReady = 0;
+  let missingScoreGoals = 0;
+  for (let mw = from; mw <= to; mw++) {
+    const list =
+      typeof filterMatchesForLeagueWeek === "function"
+        ? filterMatchesForLeagueWeek(state().matches, leagueFilter, mw)
+        : (state().matches || []).filter(
+            (m) => m.leagueId === leagueFilter && (m.matchday === `MW ${mw}` || !m.matchday),
+          );
+    let weekFinished = 0;
+    let weekAttention = 0;
+    let weekReady = 0;
+    for (const m of list) {
+      localFixtures += 1;
+      const bucket = mwFixtureStatusBucket(m);
+      if (bucket === "FT") {
+        finished += 1;
+        weekFinished += 1;
+        if (mwFixtureNeedsAttention(m)) {
+          needsAttention += 1;
+          weekAttention += 1;
+          missingScoreGoals += 1;
+        } else {
+          dataReady += 1;
+          weekReady += 1;
+        }
+      } else if (mwFixtureNeedsAttention(m)) {
+        needsAttention += 1;
+        weekAttention += 1;
+      }
     }
-    if (compareBtn) {
-      const ready = tmSyncLocalProxyReady() && Boolean(resolveTmCompetitionId(leagueFilter));
-      compareBtn.disabled = !ready;
+    weeks.push({
+      matchweek: mw,
+      localCount: list.length,
+      finished: weekFinished,
+      attention: weekAttention,
+      ready: weekReady,
+      unknownRemote: true,
+    });
+  }
+  return {
+    leagueId: leagueFilter,
+    from,
+    to,
+    weekCount: to - from + 1,
+    localFixtures,
+    finished,
+    needsAttention,
+    dataReady,
+    missingScoreGoals,
+    estimatedFetchWeeks: to - from + 1,
+    weeks,
+    generatedAt: Date.now(),
+    note:
+      "Local preview only. Transfermarkt fixture counts and SofaScore goal coverage require a live fetch. Proceed queues drafts for review — nothing is saved until Save Match / Save All Reviewed.",
+  };
+}
+
+function mwCatchUpDryRunHtml(preview) {
+  if (!preview) return "";
+  const rows = (preview.weeks || [])
+    .map(
+      (w) =>
+        `<tr><td>MW ${w.matchweek}</td><td>${w.localCount}</td><td>${w.finished}</td><td>${w.attention}</td><td>${w.ready}</td><td class="admin-muted">Requires fetch</td></tr>`,
+    )
+    .join("");
+  return `<div class="mw-catchup-dryrun" id="mwCatchUpDryRun" role="region" aria-label="Catch-up dry run">
+    <h4 class="mw-catchup-dryrun__title">Catch-up preview · ${esc(String(preview.leagueId || "").toUpperCase())} MW ${preview.from}–${preview.to}</h4>
+    <p class="admin-muted mw-catchup-dryrun__note">${esc(preview.note)}</p>
+    <ul class="mw-catchup-dryrun__stats">
+      <li><strong>${preview.weekCount}</strong> weeks</li>
+      <li><strong>${preview.localFixtures}</strong> local fixtures</li>
+      <li><strong>${preview.finished}</strong> finished</li>
+      <li><strong>${preview.needsAttention}</strong> need attention</li>
+      <li><strong>${preview.dataReady}</strong> data ready</li>
+      <li><strong>${preview.estimatedFetchWeeks}</strong> weeks to fetch (est.)</li>
+    </ul>
+    <div class="mw-catchup-dryrun__table-wrap">
+      <table class="admin-table admin-table-compact">
+        <thead><tr><th>Week</th><th>Local</th><th>Finished</th><th>Attention</th><th>Ready</th><th>Remote</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="mw-catchup-dryrun__actions">
+      <button type="button" class="mw-btn-ghost" id="btnCatchUpDryRunCancel">Cancel</button>
+      <button type="button" class="mw-btn-primary" id="btnCatchUpDryRunRun" title="Fetch TM + SS and queue for review (no direct save)">Fetch &amp; queue for review</button>
+    </div>
+  </div>`;
+}
+
+/**
+ * One matchweek: TM fixtures/scores + SofaScore goals/assists (+ XIs by default).
+ * persistMode "queue" (default for UI) enqueues review drafts; "upsert" keeps legacy direct save.
+ * Does not seed match positions until explicit Save.
+ */
+async function catchUpOneMatchweekResultsAndGoals({
+  matchweek,
+  season,
+  compId,
+  persistMode = "queue",
+  lineups = true,
+} = {}) {
+  const mwTag = `MW ${matchweek}`;
+  const localMatches =
+    typeof filterMatchesForLeagueWeek === "function"
+      ? filterMatchesForLeagueWeek(state().matches, leagueFilter, matchweek)
+      : state().matches.filter(
+          (m) => m.leagueId === leagueFilter && (m.matchday === mwTag || !m.matchday),
+        );
+  const teams = teamsForLeague(leagueFilter).map((t) => ({
+    id: t.id,
+    name: t.name,
+    stadium: t.stadium,
+    clubId: TransfermarktTeams.clubIdForTeam(t),
+  }));
+
+  const result = await TransfermarktSync.fetchAndCompareMatchday({
+    localMatches,
+    teams,
+    compId,
+    season,
+    matchday: matchweek,
+  });
+  tmMatchdaySyncState = {
+    ...result,
+    leagueId: leagueFilter,
+    matchweek,
+    season,
+    ignoredAdd: new Set(),
+    ignoredUpdate: new Set(),
+    ignoredRemove: new Set(),
+  };
+
+  const tmCount = result.tmFixtures?.length ?? 0;
+  if (!tmCount) {
+    return {
+      matchweek,
+      empty: true,
+      saved: 0,
+      tmCount: 0,
+      ssIds: 0,
+      goalsApplied: 0,
+      ssFailed: 0,
+      tmFixtures: [],
+    };
+  }
+
+  const draftsById = new Map();
+  for (const entry of result.diff?.toAdd ?? []) {
+    const built = buildMatchFromTmFixture(entry, matchweek);
+    built.goalEvents = [];
+    draftsById.set(built.id, built);
+  }
+  for (const entry of result.diff?.toUpdate ?? []) {
+    const local = entry.local;
+    if (!local?.id) continue;
+    const next = patchMatchFromTm(cloneMwReviewValue(local), entry.tm, ["score", "time"]);
+    next.lineups = cloneMwReviewValue(local.lineups) || { home: [], away: [] };
+    next.formation = cloneMwReviewValue(local.formation) || next.formation || ["—", "—"];
+    next.goalEvents = cloneMwReviewValue(local.goalEvents) || [];
+    draftsById.set(local.id, next);
+  }
+  for (const m of localMatches) {
+    if (!draftsById.has(m.id)) draftsById.set(m.id, cloneMwReviewValue(m));
+  }
+
+  const fixtureBases = [...draftsById.entries()].map(([matchId, d]) => ({
+    matchId,
+    homeTeamId: d.homeTeamId,
+    awayTeamId: d.awayTeamId,
+    homeName: state().teams.find((t) => t.id === d.homeTeamId)?.name || "",
+    awayName: state().teams.find((t) => t.id === d.awayTeamId)?.name || "",
+    time: d.time || "",
+    base: d,
+    fromQueue: false,
+  }));
+
+  let roundEvents = [];
+  try {
+    roundEvents = await SofaScoreSync.fetchRoundEvents(leagueFilter, season, matchweek);
+  } catch (err) {
+    console.warn(`Catch-up MW ${matchweek}: SofaScore round failed`, err);
+  }
+
+  const mapped = SofaScoreSync.matchRoundEventsToFixtures(roundEvents, fixtureBases, {
+    leagueId: leagueFilter,
+  });
+  const withIds = mapped.filter((f) => f.sofaScoreEventId && !f.ssAmbiguous);
+  const enrichByEvent = new Map();
+  if (withIds.length) {
+    const enrichRows = await SofaScoreSync.fetchWeekEnrichment(
+      withIds.map((f) => f.sofaScoreEventId),
+      { lineups: Boolean(lineups) },
+    );
+    for (const row of enrichRows) enrichByEvent.set(String(row.eventId), row);
+  }
+
+  const byMatchId = new Map(mapped.map((f) => [f.matchId, f]));
+  let saved = 0;
+  let queued = 0;
+  let goalsApplied = 0;
+  let ssFailed = 0;
+  let xiApplied = 0;
+  const queueMode = persistMode !== "upsert";
+
+  for (const [id, draft] of draftsById) {
+    if (mwCatchUpCancelRequested) break;
+    let next = draft;
+    let changeTags = [];
+    const fix = byMatchId.get(id);
+    if (fix?.ssAmbiguous) {
+      changeTags.push("ss-ambiguous");
+      if (fix.sofaScoreEventId) next = { ...next, sofaScoreEventId: String(fix.sofaScoreEventId) };
+    } else if (fix?.sofaScoreEventId) {
+      const enrich = enrichByEvent.get(String(fix.sofaScoreEventId));
+      if (enrich && !(enrich.error && !(enrich.goalEvents ?? []).length && !enrich.lineups)) {
+        const kickoff =
+          fix.startTimestamp && typeof SofaScoreSync !== "undefined" && SofaScoreSync.formatKickoffMyt
+            ? (() => {
+                const k = SofaScoreSync.formatKickoffMyt(fix.startTimestamp);
+                return k
+                  ? {
+                      startTimestamp: k.startTimestamp,
+                      dateIso: k.dateIso,
+                      time: k.timeLabel,
+                      kickoff: k.clock,
+                    }
+                  : null;
+              })()
+            : enrich.kickoff || null;
+        const applied = applySsEnrichmentToDraft(
+          { ...next, startTimestamp: fix.startTimestamp || next.startTimestamp, dateIso: fix.dateIso || next.dateIso },
+          {
+            eventId: fix.sofaScoreEventId,
+            goalEvents: enrich.goalEvents,
+            lineups: lineups ? enrich.lineups : null,
+            error: enrich.error || "",
+            ssEntity: fix.ssEntity,
+            kickoff,
+            components: enrich.components,
+          },
+          { applyGoals: true, applyLineups: Boolean(lineups) },
+        );
+        next = applied.draft;
+        changeTags = applied.changeTags || [];
+        if (applied.changeTags.includes("goals")) goalsApplied += 1;
+        if (applied.changeTags.includes("lineups")) xiApplied += 1;
+        if (enrich.error) ssFailed += 1;
+      } else {
+        next = { ...next, sofaScoreEventId: String(fix.sofaScoreEventId) };
+        changeTags = ["sofaScoreEventId"];
+        if (enrich?.error) {
+          ssFailed += 1;
+          changeTags.push("ss-error");
+        }
+      }
+    }
+    if (queueMode) {
+      const local = state().matches.find((m) => m.id === id);
+      const isNew = !local;
+      const baseChanges = isNew
+        ? ["fixture", "score", "time", ...changeTags]
+        : ["score", "time", ...changeTags];
+      upsertMwReviewItem({
+        mode: isNew ? "create" : "update",
+        existingId: isNew ? "" : id,
+        source: "catch-up",
+        reviewed: false,
+        leagueId: leagueFilter,
+        draft: next,
+        localSnapshot: local ? cloneMwReviewValue(local) : null,
+        changes: [...new Set(baseChanges.filter(Boolean))],
+      });
+      queued += 1;
+    } else {
+      FCDataStore.upsertMatch(next);
+      saved += 1;
     }
   }
+
+  return {
+    matchweek,
+    empty: false,
+    saved,
+    queued,
+    tmCount,
+    ssIds: withIds.length,
+    goalsApplied,
+    xiApplied,
+    ssFailed,
+    cancelled: Boolean(mwCatchUpCancelRequested),
+    tmFixtures: result.tmFixtures || [],
+  };
+}
+
+function catchUpDateRangeFromTmFixtures(tmFixtures) {
+  const dates = (tmFixtures ?? [])
+    .map((f) => f.dateIso)
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .sort();
+  if (!dates.length) return "";
+  const fmt = (iso) => {
+    const d = new Date(`${iso}T12:00:00`);
+    return d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short" });
+  };
+  return dates[0] === dates[dates.length - 1]
+    ? fmt(dates[0])
+    : `${fmt(dates[0])} – ${fmt(dates[dates.length - 1])}`;
+}
+
+function readCatchUpRangeInputs() {
+  const season = Number($("#tmMatchdaySeason")?.value ?? tmMatchdaySeason);
+  let from = Number($("#tmMatchdayImportFrom")?.value ?? tmMatchdayImportFrom);
+  let to = Number($("#tmMatchdayImportTo")?.value ?? tmMatchdayImportTo);
+  if (!Number.isInteger(season) || season < 1900 || season > 2100) {
+    toast("Enter a valid season start year, for example 2025");
+    return null;
+  }
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < 1 || from > 50 || to > 50) {
+    toast("Enter a valid MW range (1–50)");
+    return null;
+  }
+  if (from > to) {
+    const tmp = from;
+    from = to;
+    to = tmp;
+  }
+  return { season, from, to };
+}
+
+function showCatchUpDryRunPreview() {
+  if (typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter)) {
+    return toast("World Cup fixtures are managed manually");
+  }
+  const range = readCatchUpRangeInputs();
+  if (!range) return;
+  tmMatchdaySeason = range.season;
+  tmMatchdayImportFrom = range.from;
+  tmMatchdayImportTo = range.to;
+  mwCatchUpDryRun = buildCatchUpDryRunLocal(range.from, range.to);
+  mwImportWorkspaceOpen = true;
+  const host = $("#mwCatchUpDryRunHost");
+  if (host) {
+    host.innerHTML = mwCatchUpDryRunHtml(mwCatchUpDryRun);
+    bindCatchUpDryRunActions();
+    host.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } else {
+    renderPanel();
+  }
+  toast(`Catch-up preview ready for MW ${range.from}–${range.to} (no data written)`);
+}
+
+function bindCatchUpDryRunActions() {
+  $("#btnCatchUpDryRunCancel")?.addEventListener("click", () => {
+    mwCatchUpDryRun = null;
+    const host = $("#mwCatchUpDryRunHost");
+    if (host) host.innerHTML = "";
+    else refreshMatchweekPartial(["import"]);
+  });
+  $("#btnCatchUpDryRunRun")?.addEventListener("click", () => {
+    runCatchUpMatchweekRangeQueued();
+  });
+}
+
+/** Catch-up after dry-run: fetch + queue for review (no direct upsert). */
+async function runCatchUpMatchweekRangeQueued() {
+  if (typeof isWorldCupLeague === "function" && isWorldCupLeague(leagueFilter)) {
+    return toast("World Cup fixtures are managed manually");
+  }
+  if (typeof TransfermarktSync === "undefined" || typeof TransfermarktTeams === "undefined") {
+    return toast("Transfermarkt sync module failed to load");
+  }
+  if (typeof SofaScoreSync === "undefined") {
+    return toast("SofaScore sync module failed to load");
+  }
+  if (!tmSyncLocalProxyReady() || !SofaScoreSync.isLocalProxyHost?.()) {
+    return toast("Run serve.bat locally — Catch up MWs needs the local server proxy");
+  }
+  const compId = resolveTmCompetitionId(leagueFilter);
+  if (!compId) return toast("No Transfermarkt competition mapping for this league — set it in Leagues");
+
+  const range = readCatchUpRangeInputs();
+  if (!range) return;
+  const { season, from, to } = range;
+  tmMatchdaySeason = season;
+  tmMatchdayImportFrom = from;
+  tmMatchdayImportTo = to;
+
+  if (
+    !confirm(
+      `Fetch Catch-up MW ${from}–${to} and queue for review?\n\nTransfermarkt fixtures/scores + SofaScore goals/assists.\nNothing is saved until Save Match / Save All Reviewed.\nNo starting XIs or player positions.`,
+    )
+  ) {
+    return;
+  }
+
+  if (!beginMwImportBusy(`Catch up ${from}/${to}…`)) return;
+  mwCatchUpCancelRequested = false;
+
+  let queuedTotal = 0;
+  let goalsTotal = 0;
+  let weeksOk = 0;
+  let weeksEmpty = 0;
+  let weeksFailed = 0;
+  let lastOk = null;
+
+  try {
+    for (let mw = from; mw <= to; mw++) {
+      if (mwCatchUpCancelRequested) break;
+      setMwImportButtonsBusy(true, `Catch up ${mw}/${to}…`, true);
+      setMatchweekTmSyncStatusText(`Catch up MW ${mw}/${to}: Transfermarkt + SofaScore goals…`);
+      try {
+        const row = await catchUpOneMatchweekResultsAndGoals({
+          matchweek: mw,
+          season,
+          compId,
+          persistMode: "queue",
+        });
+        if (row.empty) {
+          weeksEmpty += 1;
+          setMatchweekTmSyncStatusText(`Catch up MW ${mw}: no TM fixtures — skipped`);
+          continue;
+        }
+        weeksOk += 1;
+        queuedTotal += row.queued || 0;
+        goalsTotal += row.goalsApplied;
+        lastOk = row;
+        setMatchweekTmSyncStatusText(
+          `Catch up MW ${mw}: queued ${row.queued || 0} · SS ${row.ssIds} ids · goals ${row.goalsApplied}${row.ssFailed ? ` · ${row.ssFailed} SS errors` : ""}`,
+        );
+      } catch (err) {
+        weeksFailed += 1;
+        console.error(err);
+        setMatchweekTmSyncStatusText(
+          `Catch up MW ${mw} failed: ${String(err?.message ?? err).slice(0, 100)}`,
+        );
+      }
+    }
+
+    const statusText = [
+      mwCatchUpCancelRequested ? "Catch up cancelled" : `Catch up ${leagueFilter.toUpperCase()} MW ${from}–${to}`,
+      `${weeksOk} week${weeksOk === 1 ? "" : "s"} fetched`,
+      `${queuedTotal} queued for review`,
+      goalsTotal ? `${goalsTotal} with SS goals` : null,
+      weeksEmpty ? `${weeksEmpty} empty skipped` : null,
+      weeksFailed ? `${weeksFailed} failed` : null,
+      "not saved yet",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    mwGameweekFetchStatus = {
+      leagueId: leagueFilter,
+      matchweek: lastOk?.matchweek || to,
+      text: statusText,
+    };
+    mwCatchUpDryRun = null;
+    toast(statusText);
+    mwImportWorkspaceOpen = true;
+    renderPanel();
+  } catch (err) {
+    console.error(err);
+    toast(String(err?.message ?? err).slice(0, 180));
+    renderPanel();
+  } finally {
+    mwCatchUpCancelRequested = false;
+    endMwImportBusy();
+  }
+}
+
+/** @deprecated Direct-save path retained for tests; UI uses dry-run → queue. */
+async function catchUpMatchweekRange() {
+  showCatchUpDryRunPreview();
 }
 
 async function fetchGameweekHybrid() {
@@ -16405,28 +19461,18 @@ async function fetchGameweekHybrid() {
 
   if (
     !confirm(
-      `Fetch MW ${matchweek}?\n\nTransfermarkt: fixtures + scores\nSofaScore: goals and assists\n\nStarting XIs are optional and not fetched by default.\nQueued for review — nothing saved until Save Match / Save All Reviewed.`,
+      `Fetch MW ${matchweek}?\n\nTransfermarkt: fixtures + scores\nSofaScore: goals, assists, kickoff (MYT), and starting XIs when available\n\nQueued for review — nothing saved until Save Match / Save All Reviewed.\nA complete XI is not required to save results.`,
     )
   ) {
     return;
   }
-  const wantSsLineups = confirm(
-    `Also fetch SofaScore starting XIs for MW ${matchweek}?\n\nChoose Cancel for results-only (recommended).\nOK = include optional XIs in the review queue.`,
+  // Default ON: fetch lineups. Explicit results-only skip remains available.
+  const resultsOnly = confirm(
+    `Results-only import for MW ${matchweek}?\n\nOK = skip starting XIs (faster).\nCancel = fetch SofaScore XIs by default (recommended).`,
   );
+  const wantSsLineups = !resultsOnly;
 
-  const btn = $("#btnFetchGameweek");
-  const compareBtn = $("#btnTmMatchdayRefresh");
-  const importBtn = $("#btnTmMatchdayImportRange");
-  const setBusy = (busy, label) => {
-    if (btn) {
-      btn.disabled = busy;
-      btn.textContent = busy ? label || "Fetching…" : "Fetch gameweek";
-    }
-    if (compareBtn) compareBtn.disabled = busy;
-    if (importBtn) importBtn.disabled = busy;
-  };
-
-  setBusy(true, "Fetching TM…");
+  if (!beginMwImportBusy("Importing TM…")) return;
   setMatchweekTmSyncStatusText(`MW ${matchweek}: fetching Transfermarkt fixtures…`);
 
   let tmAdded = 0;
@@ -16471,7 +19517,7 @@ async function fetchGameweekHybrid() {
     tmAdded = enqueueTmAdds(result.diff?.toAdd ?? [], matchweek, "gw-fetch", omitGoals).length;
     tmSynced = enqueueTmSyncs(result.diff?.toUpdate ?? [], "gw-fetch", false, omitGoals).length;
 
-    setBusy(true, "Fetching SS round…");
+    setMwImportButtonsBusy(true, "Importing SS…", true);
     setMatchweekTmSyncStatusText(
       `TM ${result.tmFixtures?.length ?? 0} fixtures · queued +${tmAdded} / ${tmSynced} updates · resolving SofaScore ids…`,
     );
@@ -16520,6 +19566,7 @@ async function fetchGameweekHybrid() {
     const withIds = mapped.filter((f) => f.sofaScoreEventId);
     ssIds = withIds.length;
 
+    // Conservative merge preserves existing assists; still warn when assists exist.
     const localsWithAssists = mapped.filter((f) => {
       const local = state().matches.find((m) => m.id === f.matchId) || f.base;
       return (local?.goalEvents ?? []).some((g) => String(g?.assist ?? "").trim());
@@ -16527,7 +19574,7 @@ async function fetchGameweekHybrid() {
     let applyGoals = true;
     if (localsWithAssists.length) {
       applyGoals = confirm(
-        `${localsWithAssists.length} match${localsWithAssists.length === 1 ? "" : "es"} already have assists saved. Replace goal events with SofaScore goals+assists for this week?`,
+        `${localsWithAssists.length} match${localsWithAssists.length === 1 ? "" : "es"} already have assists saved. Merge SofaScore goals+assists into the review queue?\n\nExisting assists are preserved when the source leaves assist blank. Conflicts are flagged for review.`,
       );
     }
 
@@ -16541,12 +19588,30 @@ async function fetchGameweekHybrid() {
       });
       if (localsWithXi.length) {
         applyLineups = confirm(
-          `${localsWithXi.length} match${localsWithXi.length === 1 ? "" : "es"} already have a starting XI saved. Replace XIs with SofaScore for this week?`,
+          `${localsWithXi.length} match${localsWithXi.length === 1 ? "" : "es"} already have a starting XI saved. Apply SofaScore XIs into the review queue?\n\nEmpty Sofascore responses will not clear saved XIs. Review before Save.`,
         );
       }
     }
 
-    setBusy(true, applyLineups ? "Fetching XI…" : "Fetching goals…");
+    for (const fix of mapped) {
+      if (fix.ssAmbiguous) {
+        enqueueSsWeekPatch(
+          fix.base,
+          {
+            eventId: fix.sofaScoreEventId || "",
+            error: "Ambiguous or low-confidence Sofascore event — review before binding.",
+            ssAmbiguous: true,
+            ssEntity: fix.ssEntity,
+            kickoff: fix.startTimestamp
+              ? { startTimestamp: fix.startTimestamp, dateIso: fix.dateIso, time: fix.base?.time }
+              : null,
+          },
+          { applyGoals: false, applyLineups: false, source: "gw-fetch" },
+        );
+      }
+    }
+
+    setMwImportButtonsBusy(true, applyLineups ? "Importing XI…" : "Importing goals…", true);
     setMatchweekTmSyncStatusText(
       `TM ${result.tmFixtures?.length ?? 0} fixtures · SS ${ssIds} ids · fetching goals and assists${applyLineups ? " + XIs" : ""}…`,
     );
@@ -16573,12 +19638,33 @@ async function fetchGameweekHybrid() {
         continue;
       }
       const item = enqueueSsWeekPatch(
-        fix.base,
+        {
+          ...fix.base,
+          startTimestamp: fix.startTimestamp || fix.base.startTimestamp,
+          dateIso: fix.dateIso || fix.base.dateIso,
+        },
         {
           eventId: fix.sofaScoreEventId,
           lineups: enrich.lineups,
           goalEvents: enrich.goalEvents,
           error: enrich.error || "",
+          ssEntity: fix.ssEntity,
+          ssAmbiguous: fix.ssAmbiguous,
+          kickoff: fix.startTimestamp
+            ? {
+                startTimestamp: fix.startTimestamp,
+                dateIso: fix.dateIso,
+                time:
+                  (typeof SofaScoreSync !== "undefined" && SofaScoreSync.formatKickoffMyt
+                    ? SofaScoreSync.formatKickoffMyt(fix.startTimestamp)?.timeLabel
+                    : "") || fix.base?.time,
+                kickoff:
+                  typeof SofaScoreSync !== "undefined" && SofaScoreSync.formatKickoffMyt
+                    ? SofaScoreSync.formatKickoffMyt(fix.startTimestamp)?.clock
+                    : "",
+              }
+            : enrich.kickoff || null,
+          components: enrich.components,
         },
         {
           applyGoals,
@@ -16597,7 +19683,7 @@ async function fetchGameweekHybrid() {
       `SS ${ssIds} ids`,
       `goals ${ssEnriched}/${ssIds || 0}`,
       ssGoals ? `${ssGoals} with scorers` : null,
-      applyLineups ? `XI ${ssLineups}/${ssIds || 0}` : "XI skipped",
+      applyLineups ? `XI ${ssLineups}/${ssIds || 0}` : "XI skipped (results-only)",
       ssFailed ? `${ssFailed} SS errors` : null,
       `queued +${tmAdded}/${tmSynced} updates`,
     ]
@@ -16605,6 +19691,7 @@ async function fetchGameweekHybrid() {
       .join(" · ");
     mwGameweekFetchStatus = { leagueId: leagueFilter, matchweek, text: statusText };
     toast(statusText);
+    mwImportWorkspaceOpen = true;
     renderPanel();
   } catch (err) {
     console.error(err);
@@ -16612,15 +19699,12 @@ async function fetchGameweekHybrid() {
     mwGameweekFetchStatus = {
       leagueId: leagueFilter,
       matchweek,
-      text: `Fetch gameweek failed: ${msg.slice(0, 120)}`,
+      text: `Import this week failed: ${msg.slice(0, 120)}`,
     };
     toast(msg.slice(0, 180));
     renderPanel();
   } finally {
-    const ready = tmSyncLocalProxyReady() && Boolean(resolveTmCompetitionId(leagueFilter));
-    setBusy(false);
-    if (compareBtn) compareBtn.disabled = !ready;
-    if (importBtn) importBtn.disabled = !ready;
+    endMwImportBusy();
   }
 }
 
@@ -16631,7 +19715,7 @@ function markAllMwReviewReviewed() {
   for (const row of rows) row.reviewed = true;
   persistMwReviewQueue();
   toast(`Marked ${rows.length} match${rows.length === 1 ? "" : "es"} reviewed — not saved yet`);
-  renderPanel();
+  refreshMatchweekPartial(["queue", "nav"]);
 }
 
 function maybeAdvanceLiveMatchweek(week) {
@@ -16724,9 +19808,41 @@ function bindTmMatchdaySync() {
     const season = Number(e.target.value);
     if (Number.isInteger(season)) tmMatchdaySeason = season;
   });
-  $("#btnTmMatchdayRefresh")?.addEventListener("click", refreshTransfermarktMatchday);
+  $("#btnTmMatchdayRefresh")?.addEventListener("click", (e) => {
+    refreshTransfermarktMatchday({ force: e.shiftKey });
+  });
   $("#btnFetchGameweek")?.addEventListener("click", fetchGameweekHybrid);
+  $("#btnVerifyMatchweek")?.addEventListener("click", verifySelectedMatchweek);
+  document.querySelectorAll("[data-mw-verify-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mwVerifyFilter = btn.getAttribute("data-mw-verify-filter") || "all";
+      refreshMatchweekPartial?.(["queue"]) || renderPanel();
+    });
+  });
+  document.querySelectorAll("[data-mw-verify-open]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-mw-verify-open");
+      if (!id) return;
+      matchEditId = id;
+      mwCreatingFixture = false;
+      stageMwEditorDraft(cloneMwReviewValue(state().matches.find((m) => m.id === id)));
+      renderPanel();
+      $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+  document.querySelectorAll("[data-mw-verify-apply]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyMwVerifyCorrectionToDraft(btn.getAttribute("data-mw-verify-apply"));
+    });
+  });
   $("#btnTmMatchdayImportRange")?.addEventListener("click", importTransfermarktMatchweekRange);
+  $("#btnCatchUpMatchweeks")?.addEventListener("click", showCatchUpDryRunPreview);
+  $("#btnCatchUpCancelRun")?.addEventListener("click", () => {
+    if (!mwImportBusy) return toast("No Catch-up is running");
+    mwCatchUpCancelRequested = true;
+    toast("Cancel requested — finishes the current matchweek, then stops");
+  });
+  bindCatchUpDryRunActions();
   $("#tmMatchdayImportFrom")?.addEventListener("change", (e) => {
     const n = Number(e.target.value);
     if (Number.isInteger(n)) tmMatchdayImportFrom = n;
@@ -16767,8 +19883,18 @@ function bindTmMatchdaySync() {
   });
 }
 
+/** True when list filters would make drag-persist rewrite only a subset of the MW. */
+function mwFixtureDragBlockedByFilters() {
+  return (
+    Boolean(mwClubFilter) ||
+    Boolean(String(mwFixtureSearch || "").trim()) ||
+    (mwStatusFilter && mwStatusFilter !== "all") ||
+    (mwEntryReviewFilter && mwEntryReviewFilter !== "all")
+  );
+}
+
 function bindFixtureCardDrag() {
-  if (mwClubFilter || mwFixturesView === "lineups") return;
+  if (mwFixtureDragBlockedByFilters() || mwFixturesView === "lineups" || mwFixturesView === "workspace") return;
   const list = document.querySelector(".mw-fixture-list");
   if (!list || list.dataset.fixtureDragBound === "1") return;
   list.dataset.fixtureDragBound = "1";
@@ -16801,7 +19927,12 @@ function bindFixtureCardDrag() {
       .map((c) => c.getAttribute("data-match-id"))
       .filter(Boolean);
     if (!ids.length || typeof FCDataStore.reorderMatches !== "function") return;
-    FCDataStore.reorderMatches(ids);
+    const result = FCDataStore.reorderMatches(ids);
+    if (!result?.ok) {
+      toast(result?.error?.message || "Could not save fixture order");
+      refreshMatchweekPartial(["fixtures", "nav"]);
+      return;
+    }
     syncToAppArrays();
     toast("Fixture order saved");
     list.querySelectorAll(".mw-fixture-sort").forEach((c) => c.classList.remove("is-drag-over"));
@@ -16926,18 +20057,21 @@ function bindMatchweek() {
   });
 
   $("#btnAddGoal")?.addEventListener("click", () => {
-    const tbody = $("#goalEventsBody");
-    const homeId = $("#matchHome")?.value;
-    const awayId = $("#matchAway")?.value;
-    if (!tbody || !homeId) return toast("Choose home team first");
-    const i = tbody.querySelectorAll(".ge-row").length;
-    tbody.insertAdjacentHTML("beforeend", renderGoalEventRowHtml({}, i, homeId, awayId, null));
-    bindGoalEventDeletes();
-    bindGoalEventRowHandlers();
+    appendGoalEventRow({}, { focus: true });
+    updateMwGoalScoreHint();
   });
+  $("#btnPrepareGoalRows")?.addEventListener("click", prepareMissingGoalRowsFromScore);
+  $("#btnRepeatLastScorer")?.addEventListener("click", repeatLastGoalScorer);
+  $("#btnFocusNextIncompleteGoal")?.addEventListener("click", focusNextIncompleteGoalRow);
+  $("#matchHomeScore")?.addEventListener("input", updateMwGoalScoreHint);
+  $("#matchAwayScore")?.addEventListener("input", updateMwGoalScoreHint);
+  $("#goalEventsBody")?.addEventListener("input", () => updateMwGoalScoreHint());
+  $("#goalEventsBody")?.addEventListener("change", () => updateMwGoalScoreHint());
 
+  bindMwGoalKeyboardShortcuts();
   bindGoalEventDeletes();
   bindGoalEventRowHandlers();
+  updateMwGoalScoreHint();
   bindCopyLineupHandlers();
 
   bindLineupSlotHandlers();
@@ -16951,54 +20085,14 @@ function bindMatchweek() {
       renderPanel();
     });
   });
-  document.querySelectorAll("[data-mw-entry-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      persistMwEditorDraftFromDom();
-      mwEntryReviewFilter = btn.getAttribute("data-mw-entry-filter") || "all";
-      mwLineupPage = 1;
-      renderPanel();
-    });
-  });
   document.querySelectorAll("[data-mw-status-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       persistMwEditorDraftFromDom();
       const next = btn.getAttribute("data-mw-status-filter") || "all";
       mwStatusFilter = mwStatusFilter === next && btn.closest(".matchweek-stat-row") ? "all" : next;
       mwLineupPage = 1;
-      renderPanel();
+      refreshMatchweekPartial(["stats", "fixtures", "nav"]);
       document.querySelector(".matchweek-fixtures-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-  });
-  $("#mwFixtureSearch")?.addEventListener("input", () => {
-    mwFixtureSearch = $("#mwFixtureSearch")?.value || "";
-  });
-  $("#mwFixtureSearch")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      persistMwEditorDraftFromDom();
-      mwFixtureSearch = $("#mwFixtureSearch")?.value || "";
-      renderPanel();
-      $("#mwFixtureSearch")?.focus();
-    }
-  });
-  $("#mwFixtureSearch")?.addEventListener("change", () => {
-    persistMwEditorDraftFromDom();
-    mwFixtureSearch = $("#mwFixtureSearch")?.value || "";
-    renderPanel();
-  });
-  $("#mwClubFilter")?.addEventListener("change", () => {
-    persistMwEditorDraftFromDom();
-    mwClubFilter = $("#mwClubFilter")?.value || "";
-    mwLineupPage = 1;
-    renderPanel();
-  });
-  document.querySelectorAll("[data-mw-fixtures-view]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      persistMwEditorDraftFromDom();
-      const view = btn.getAttribute("data-mw-fixtures-view") || "matches";
-      mwFixturesView = view === "workspace" ? "workspace" : view === "lineups" ? "lineups" : "matches";
-      if (mwFixturesView === "lineups") mwLineupPage = 1;
-      renderPanel();
     });
   });
   document.querySelectorAll("[data-mw-lineup-page]").forEach((btn) => {
@@ -17018,8 +20112,9 @@ function bindMatchweek() {
   });
   document.querySelectorAll("[data-mw-open-match-layout]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (!confirmLeaveMwEditorIfDirty()) return;
       persistMwEditorDraftFromDom();
-      leaveMwReviewEditor({ persist: true });
+      leaveMwReviewEditor({ persist: false });
       mwFixturesView = "matches";
       matchEditId = btn.getAttribute("data-mw-open-match-layout") || "";
       renderPanel();
@@ -17052,6 +20147,7 @@ function bindMatchweek() {
   });
 
   const startNewFixture = () => {
+    if (!confirmLeaveMwEditorIfDirty()) return;
     leaveMwReviewEditor({ persist: true });
     matchEditId = "";
     mwCreatingFixture = true;
@@ -17060,10 +20156,10 @@ function bindMatchweek() {
     $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   $("#btnNewMwMatch")?.addEventListener("click", startNewFixture);
-  $("#btnNewMwMatchEmpty")?.addEventListener("click", startNewFixture);
   $("#btnNewMwMatchCollapsed")?.addEventListener("click", startNewFixture);
 
   const closeEditorToList = () => {
+    if (!confirmLeaveMwEditorIfDirty()) return;
     closeMwEditor();
     renderPanel();
     document.querySelector(".matchweek-fixtures-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -17071,50 +20167,28 @@ function bindMatchweek() {
   $("#btnCancelMwMatch")?.addEventListener("click", closeEditorToList);
   $("#btnCloseMwEditor")?.addEventListener("click", closeEditorToList);
 
-  document.querySelectorAll("[data-edit-mw-match]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      leaveMwReviewEditor({ persist: true });
-      mwCreatingFixture = false;
-      matchEditId = btn.getAttribute("data-edit-mw-match") || "";
-      stageMwEditorDraft(null);
-      renderPanel();
-      $("#mwMatchEditor")?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
+  $("#btnSkipMwReviewItem")?.addEventListener("click", () => {
+    const item = currentMwReviewItem();
+    if (!item) return;
+    if (!confirm("Skip this fetched match?\n\nIt will leave the review queue unsaved. Existing fixtures are unchanged.")) return;
+    skipMwReviewItem(item.queueId);
+    leaveMwReviewEditor({ persist: false });
+    matchEditId = "";
+    mwCreatingFixture = false;
+    stageMwEditorDraft(null);
+    renderPanel();
   });
-
-  document.querySelectorAll("[data-record-pos-match]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const matchId = btn.getAttribute("data-record-pos-match") || "";
-      const side = btn.getAttribute("data-record-pos-side") === "away" ? "away" : "home";
-      if (!matchId) return;
-      navigateMatchweekToPlayersPositions(matchId, side);
-    });
+  $("#btnMarkMwReviewed")?.addEventListener("click", () => {
+    markCurrentMwReviewReviewed();
   });
-
-  document.querySelectorAll("[data-mw-review-open]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      openMwReviewItem(btn.getAttribute("data-mw-review-open") || "");
-    });
-  });
-  $("#btnMarkMwReviewed")?.addEventListener("click", markCurrentMwReviewReviewed);
-  $("#btnMarkAllReviewedMw")?.addEventListener("click", markAllMwReviewReviewed);
-  $("#btnSaveAllReviewedMw")?.addEventListener("click", saveAllReviewedMwMatches);
-  $("#btnSaveAllReviewedMwEditor")?.addEventListener("click", saveAllReviewedMwMatches);
-
-  document.querySelectorAll("[data-del-mw-match]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!confirm("Remove this fixture?")) return;
-      const id = btn.getAttribute("data-del-mw-match");
-      FCDataStore.removeMatch(id);
-      if (matchEditId === id) matchEditId = "";
-      syncToAppArrays();
-      toast("Fixture removed");
-      renderPanel();
-    });
-  });
-
   $("#btnSaveMwMatch")?.addEventListener("click", saveCurrentMwMatch);
+  $("#btnSaveMwMatchNext")?.addEventListener("click", saveCurrentMwMatchAndNext);
 
+  bindMwFixtureNavHandlers();
+  bindMwImportWorkspaceToggle();
+  bindMwReviewQueueHandlers();
+  bindMwFixtureListHandlers();
+  bindMwFixtureToolbarHandlers(document.querySelector(".matchweek-primary-toolbar") || document);
   bindMatchweekWorkspace();
   bindTmMatchdaySync();
   bindFixtureCardDrag();
@@ -17152,11 +20226,46 @@ function bindCopyLineupHandlers() {
   $("#btnSsFetchBothLineups")?.addEventListener("click", () => {
     fetchSofaScoreLineupsForEditor(["home", "away"]);
   });
+  $("#btnSsFetchGoalsAssists")?.addEventListener("click", () => {
+    fetchSofaScoreGoalsAssistsForEditor();
+  });
+  $("#btnSsFetchAll")?.addEventListener("click", () => {
+    fetchSofaScoreAllForEditor();
+  });
+  $("#btnSsRefindMatch")?.addEventListener("click", () => {
+    rediscoverSofaScoreMatchForEditor();
+  });
   $("#btnTmFetchGoalsAssists")?.addEventListener("click", () => {
     fetchTransfermarktGoalsAssistsForEditor();
   });
 
   bindLineupRosterPickHandlers();
+}
+
+function filterLineupRosterPick(root) {
+  if (!root) return;
+  const q = String(root.querySelector("[data-roster-pick-search]")?.value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  const rows = root.querySelectorAll(".mw-roster-pick__row[data-roster-search]");
+  let visible = 0;
+  rows.forEach((row) => {
+    const hay = String(row.getAttribute("data-roster-search") || "");
+    const show = !q || hay.includes(q);
+    row.classList.toggle("admin-hidden", !show);
+    if (show) visible += 1;
+  });
+  const status = root.querySelector("[data-roster-pick-search-status]");
+  if (status) {
+    if (!q) {
+      status.hidden = true;
+      status.textContent = "";
+    } else {
+      status.hidden = false;
+      status.textContent = visible ? `${visible} match${visible === 1 ? "" : "es"}` : "No matches";
+    }
+  }
 }
 
 function bindLineupRosterPickHandlers() {
@@ -17173,6 +20282,17 @@ function bindLineupRosterPickHandlers() {
       }
       syncRosterPickCount(side);
     };
+
+    const searchInput = root.querySelector("[data-roster-pick-search]");
+    searchInput?.addEventListener("input", () => filterLineupRosterPick(root));
+    searchInput?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        searchInput.value = "";
+        filterLineupRosterPick(root);
+        searchInput.blur();
+      }
+    });
 
     root.querySelectorAll("[data-roster-pick-id]").forEach((cb) => {
       cb.addEventListener("change", () => onPickChange(cb));
@@ -17211,9 +20331,14 @@ function bindLineupRosterPickHandlers() {
       const list = root.querySelector("[data-roster-manual-list]");
       if (!list) return;
       const label = `${number !== "" && Number.isFinite(number) ? number : "—"} · ${name}`;
+      const search = [name, number !== "" && Number.isFinite(number) ? number : "", "manual"]
+        .filter((x) => x !== "" && x != null)
+        .join(" ")
+        .toLowerCase();
       const row = document.createElement("label");
       row.className = "mw-roster-pick__row mw-roster-pick__row--manual";
       row.setAttribute("data-roster-manual-chip", "1");
+      row.setAttribute("data-roster-search", search);
       row.innerHTML = `<input type="checkbox" data-roster-manual-keep checked />
         <span class="mw-roster-pick__name">${esc(label)}</span>
         <span class="mw-roster-pick__meta admin-muted">Manual</span>
@@ -17233,6 +20358,7 @@ function bindLineupRosterPickHandlers() {
       if (nameInput) nameInput.value = "";
       if (numInput) numInput.value = "";
       syncRosterPickCount(side);
+      filterLineupRosterPick(root);
     });
 
     root.querySelectorAll("[data-roster-manual-remove]").forEach((btn) => {
@@ -17246,6 +20372,51 @@ function bindLineupRosterPickHandlers() {
 
     syncRosterPickCount(side);
   });
+}
+
+function getCachedRosterForTeam(teamId) {
+  const id = String(teamId || "");
+  const stamp = `${(state().players || []).length}:${id}`;
+  const hit = mwRosterSearchCache.get(id);
+  if (hit && hit.stamp === stamp) return hit.players;
+  const players = playersForTeam(id);
+  mwRosterSearchCache.set(id, { stamp, players });
+  if (mwRosterSearchCache.size > 40) {
+    const first = mwRosterSearchCache.keys().next().value;
+    mwRosterSearchCache.delete(first);
+  }
+  return players;
+}
+
+function rankPlayersForGoalSearch(players, query, recentNames) {
+  const q = String(query ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  const recent = new Set((recentNames || []).map((n) => String(n).toLowerCase()));
+  const scored = [];
+  for (const p of players) {
+    const name = String(p.name ?? "");
+    const nameLo = name.toLowerCase();
+    const label = lineupPlayerComboLabel(p).toLowerCase();
+    const num = String(p.number ?? "");
+    let score = 0;
+    if (!q) {
+      score = recent.has(nameLo) ? 50 : 0;
+    } else {
+      if (num && num === q) score = 100;
+      else if (nameLo === q) score = 95;
+      else if (nameLo.startsWith(q)) score = 80;
+      else if (label.startsWith(q)) score = 75;
+      else if (nameLo.includes(q) || label.includes(q)) score = 60;
+      else if (num.includes(q)) score = 55;
+      else continue;
+      if (recent.has(nameLo)) score += 8;
+    }
+    scored.push({ p, score });
+  }
+  scored.sort((a, b) => b.score - a.score || String(a.p.name).localeCompare(String(b.p.name)));
+  return scored.map((x) => x.p);
 }
 
 function bindPlayerSearchCombos(scope = document) {
@@ -17265,7 +20436,8 @@ function bindPlayerSearchCombos(scope = document) {
     const teamId = combo.getAttribute("data-team-id") || "";
     const valueMode = combo.getAttribute("data-value-mode") === "name" ? "name" : "id";
     const emptyLabel = combo.getAttribute("data-empty-label") || "";
-    const roster = () => playersForTeam(teamId);
+    const isGoalCombo = Boolean(combo.querySelector(".ge-scorer-pick, .ge-assist-pick"));
+    const roster = () => getCachedRosterForTeam(teamId);
 
     const storedValue = (p) => (valueMode === "name" ? String(p?.name ?? "") : String(p?.id ?? ""));
     const findByStored = (val) => {
@@ -17297,14 +20469,11 @@ function bindPlayerSearchCombos(scope = document) {
         });
       }
       const players = roster().filter((p) => !taken.has(p.id) || p.id === hidden.value);
-      const matches = !q
-        ? players
-        : players.filter((p) => {
-            const label = lineupPlayerComboLabel(p).toLowerCase();
-            const name = String(p.name ?? "").toLowerCase();
-            const num = String(p.number ?? "");
-            return label.includes(q) || name.includes(q) || num.includes(q);
-          });
+      const matches = rankPlayersForGoalSearch(
+        players,
+        q,
+        isGoalCombo ? mwGoalRecentPlayers : [],
+      ).slice(0, q ? 40 : 25);
 
       const rows = [];
       if (emptyLabel) {
@@ -17315,13 +20484,16 @@ function bindPlayerSearchCombos(scope = document) {
       }
 
       if (!matches.length && q) {
-        rows.push(`<li class="mw-player-combo__empty">No match</li>`);
+        rows.push(
+          `<li class="mw-player-combo__empty">No confident roster match — switch to Manual or keep typing</li>`,
+        );
       } else {
         for (const p of matches) {
           const val = storedValue(p);
           const active = val && val === hidden.value ? " is-active" : "";
+          const recentMark = mwGoalRecentPlayers.includes(p.name) ? " · recent" : "";
           rows.push(
-            `<li role="option" class="mw-player-combo__opt${active}" data-value="${esc(val)}" tabindex="-1">${esc(lineupPlayerComboLabel(p))}</li>`,
+            `<li role="option" class="mw-player-combo__opt${active}" data-value="${esc(val)}" tabindex="-1">${esc(lineupPlayerComboLabel(p))}${recentMark ? `<span class="mw-player-combo__meta">${recentMark}</span>` : ""}</li>`,
           );
         }
       }
@@ -17350,6 +20522,7 @@ function bindPlayerSearchCombos(scope = document) {
       }
       hidden.value = storedValue(p);
       input.value = lineupPlayerComboLabel(p);
+      if (isGoalCombo) rememberMwGoalRecentPlayer(p.name);
       closeList();
       hidden.dispatchEvent(new Event("change", { bubbles: true }));
     };
@@ -17370,13 +20543,28 @@ function bindPlayerSearchCombos(scope = document) {
         pickValue("");
         return;
       }
-      const hit = roster().find((p) => {
+      const exact = roster().filter((p) => {
         const label = lineupPlayerComboLabel(p).toLowerCase();
         const name = String(p.name ?? "").toLowerCase();
-        return label === typed || name === typed;
+        return label === typed || name === typed || String(p.number ?? "") === typed;
       });
-      if (hit) pickValue(storedValue(hit));
-      else input.value = "";
+      if (exact.length === 1) {
+        pickValue(storedValue(exact[0]));
+        return;
+      }
+      if (exact.length > 1) {
+        openFiltered(input.value);
+        toast("Ambiguous player name — pick from the list");
+        return;
+      }
+      if (valueMode === "name" && typed) {
+        /* Keep unmatched imported / manual-typed names on goal combos. */
+        if (isGoalCombo) {
+          hidden.value = input.value.trim();
+          return;
+        }
+      }
+      input.value = "";
     };
 
     input.addEventListener("focus", () => {
@@ -18576,6 +21764,7 @@ function bindNationalDutyBulk() {
     const onDuty = new Set(readNationalDutyFromDom().map((e) => e.playerId));
     const roster = squadDepthRoster(teamId);
     const toAdd = [];
+    const names = [];
     for (const p of roster) {
       if (onDuty.has(p.id)) continue;
       const nat = String(p.nationality ?? "").trim();
@@ -18586,11 +21775,22 @@ function bindNationalDutyBulk() {
         note: "",
         until: "",
       });
+      names.push(`${stripCaptainSuffix(p.name)} (${nat})`);
       onDuty.add(p.id);
     }
     if (!toAdd.length) return toast("No new players for those nationalities");
+    const preview = names.slice(0, 12).join("\n") + (names.length > 12 ? `\n… +${names.length - 12} more` : "");
+    if (
+      !confirm(
+        `Add ${toAdd.length} player${toAdd.length === 1 ? "" : "s"} to National Duty?\n\nNationality filters candidates only — this stages rows until you Save.\n\n${preview}`,
+      )
+    ) {
+      return;
+    }
     const n = appendNationalDutyRows(teamId, toAdd);
-    toast(`Added ${n} player${n === 1 ? "" : "s"} by nationality`);
+    markNationalDutyDirty(true);
+    toast(`Staged ${n} player${n === 1 ? "" : "s"} — Save to keep`);
+    applyNationalDutyListFilters();
   });
 
   $("#btnNdApplyUntil")?.addEventListener("click", () => {
@@ -18628,6 +21828,7 @@ function bindNationalDutyBulk() {
       return;
     }
     if (list) list.innerHTML = nationalDutyEmptyListHtml();
+    markNationalDutyDirty(true);
     toast("Duty list cleared — Save to keep");
   });
 }
@@ -18743,6 +21944,8 @@ function bindNationalDuty() {
     btn.addEventListener("click", () => {
       const next = btn.getAttribute("data-nd-view") === "country" ? "country" : "club";
       if (next === nationalDutyView) return;
+      if (!confirmLeaveNationalDuty()) return;
+      nationalDutyDirty = false;
       nationalDutyView = next;
       renderPanel();
     });
@@ -18767,6 +21970,12 @@ function bindNationalDuty() {
   });
 
   $("#ndTeam")?.addEventListener("change", () => {
+    if (!confirmLeaveNationalDuty()) {
+      const sel = $("#ndTeam");
+      if (sel) sel.value = nationalDutyTeamFilter;
+      return;
+    }
+    nationalDutyDirty = false;
     nationalDutyTeamFilter = $("#ndTeam")?.value ?? "";
     if (tmNationalDutyState && tmNationalDutyState.teamId !== nationalDutyTeamFilter) {
       tmNationalDutyState = null;
@@ -18774,15 +21983,38 @@ function bindNationalDuty() {
     renderPanel();
   });
 
+  $("#ndListSearch")?.addEventListener("input", (e) => {
+    nationalDutySearch = e.target.value ?? "";
+    applyNationalDutyListFilters();
+  });
+  $("#ndCountryFilter")?.addEventListener("change", (e) => {
+    nationalDutyCountryFilter = e.target.value ?? "";
+    applyNationalDutyListFilters();
+  });
+  $("#btnNdResetFilters")?.addEventListener("click", () => {
+    nationalDutySearch = "";
+    nationalDutyCountryFilter = "";
+    const search = $("#ndListSearch");
+    if (search) search.value = "";
+    const country = $("#ndCountryFilter");
+    if (country) country.value = "";
+    applyNationalDutyListFilters();
+  });
+  applyNationalDutyListFilters();
+
   bindNationalDutyWindow();
   bindNationalDutyBulk();
   bindNationalDutyTm();
   bindNationalDutyTableHandlers();
 
+  $("#ndList")?.addEventListener("change", () => markNationalDutyDirty(true));
+  $("#ndList")?.addEventListener("input", () => markNationalDutyDirty(true));
+
   $("#btnNdAdd")?.addEventListener("click", () => {
     const teamId = $("#ndTeam")?.value ?? nationalDutyTeamFilter;
     if (!teamId) return toast("Choose a club first");
     appendNationalDutyRows(teamId, [{}]);
+    markNationalDutyDirty(true);
   });
 
   $("#btnSaveNationalDuty")?.addEventListener("click", () => {
@@ -18806,11 +22038,17 @@ function bindNationalDuty() {
       alert(check.errors.join("\n"));
       return;
     }
-    FCDataStore.upsertTeam({ ...team, nationalDuty: entries });
+    const result = FCDataStore.upsertTeam({ ...team, nationalDuty: entries });
+    if (result && result.ok === false) {
+      alert(result.error?.message || result.error || "National duty save failed");
+      return;
+    }
     syncToAppArrays();
+    nationalDutyDirty = false;
     toast(entries.length ? `National duty saved (${entries.length})` : "National duty cleared");
     renderPanel();
   });
+  markNationalDutyDirty(false);
 }
 
 function padLineupSlots11(lineup) {
@@ -18905,6 +22143,41 @@ const MATCH_POSITION_TAGS = ["GK", "CB", "RB", "LB", "RM", "LM", "DM", "CM", "AM
 let playerMatchPosFilter = "open";
 /** Phase 9C: unsaved match-position edits in the current player workspace. */
 let playerMatchPosDirty = false;
+/** MW range for bulk SofaScore position fetch (club + player boards). */
+let posFetchMwFrom = 1;
+let posFetchMwTo = 10;
+/** Phase 2 auto position fetch: missing-only (default) vs recheck. */
+let autoPosFetchMode = "missing";
+/** Stricter preselect: high confidence only. */
+let autoPosHighOnly = false;
+/**
+ * In-memory review workspace for automated position fetching (no persist until Save).
+ * @type {null | {
+ *   mode: "player"|"club"|"league",
+ *   leagueId: string,
+ *   teamId?: string,
+ *   playerId?: string,
+ *   from: number,
+ *   to: number,
+ *   fetchMode: "missing"|"recheck",
+ *   highOnly: boolean,
+ *   proposals: object[],
+ *   failedFixtures: object[],
+ *   skippedComplete: object[],
+ *   missingWeeks: number[],
+ *   fixturesDiscovered: number,
+ *   fixturesFetched: number,
+ *   filter: string,
+ *   query: string,
+ *   groupBy: "matchweek"|"player"|"club",
+ *   exceptionsOnly: boolean,
+ *   progress: string,
+ *   cancelled: boolean,
+ *   eventIdsPendingSave: Map<string,string>,
+ * }}
+ */
+let autoPosReview = null;
+let autoPosReviewOpen = false;
 /**
  * Phase 9D cross-tab context (in-memory only; opening never writes records).
  * @type {{ type: string, matchId: string, teamId?: string, side?: string, leagueId?: string, matchweek?: number, playerId?: string, focusMatchId?: string } | null}
@@ -18912,6 +22185,10 @@ let playerMatchPosDirty = false;
 let phase9dContext = null;
 /** Unsaved edits on the club×fixture recording board (Phase 9D). */
 let clubMatchPosDirty = false;
+
+function ppf() {
+  return typeof PlayerPositionFetch !== "undefined" ? PlayerPositionFetch : null;
+}
 
 function p9d() {
   return typeof Phase9DIntegration !== "undefined" ? Phase9DIntegration : null;
@@ -19189,6 +22466,7 @@ function clubMatchPosBoardHtml(teamId) {
         ? `<div class="club-match-pos__search">
         <input class="mw-input" type="search" data-club-pos-filter placeholder="Search name or #" autocomplete="off" aria-label="Search roster on this board" />
         <button type="button" class="mw-btn-ghost mw-btn-ghost--sm club-match-pos__search-clear" data-club-pos-filter-clear hidden aria-label="Clear search">Clear</button>
+        <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" id="btnFetchClubPosSsXi" title="Fetch this club’s starting XI from SofaScore, mark Played, and suggest positions from the formation. Edit any tag, then Save.">Fetch SofaScore XI</button>
       </div>`
         : ""
     }
@@ -19286,6 +22564,937 @@ function saveClubMatchPositionsFromDom() {
   renderPanel();
 }
 
+/**
+ * Resolve SofaScore starting XI + suggested tags for one club×fixture.
+ * @returns {Promise<{ ok: boolean, eventId?: string, suggestions: { playerId: string, tag: string }[], missing: string[], error?: string }>}
+ */
+async function fetchSsXiSuggestionsForClubMatch(match, teamId) {
+  if (!match?.id || !teamId) return { ok: false, suggestions: [], missing: [], error: "Fixture or club missing" };
+  if (typeof SofaScoreSync === "undefined") {
+    return { ok: false, suggestions: [], missing: [], error: "SofaScore sync module failed to load" };
+  }
+  const resolved = await resolveSsEventIdForMatch(match);
+  const eventId = resolved.eventId;
+  if (!eventId) {
+    return { ok: false, suggestions: [], missing: [], error: "No SofaScore match id" };
+  }
+  const parsed = await SofaScoreSync.fetchAndParseLineups(eventId);
+  if (resolved.entity?.homeTeam?.name) {
+    parsed.home.teamName = parsed.home.teamName || resolved.entity.homeTeam.name;
+    parsed.away.teamName = parsed.away.teamName || resolved.entity.awayTeam?.name || "";
+  }
+  const { homeSide, awaySide } = pairSsSidesToHomeAway(parsed, match.homeTeamId, match.awayTeamId);
+  const side = teamId === match.homeTeamId ? homeSide : teamId === match.awayTeamId ? awaySide : null;
+  if (!side) return { ok: false, eventId, suggestions: [], missing: [], error: "Club not on fixture" };
+  const starters = (side.players || []).slice(0, LINEUP_SLOTS);
+  if (!starters.length) {
+    return { ok: false, eventId, suggestions: [], missing: [], error: "No starting XI on SofaScore" };
+  }
+  const slotted = mapTmSideToLineupSlots(side, teamId);
+  const suggestions = [];
+  const missing = [];
+  const seen = new Set();
+  const sourceRows = slotted.length
+    ? slotted.map((slot, i) => ({ slot, tm: starters[i] || slot }))
+    : starters.map((tm) => ({ slot: null, tm }));
+  for (const { slot, tm } of sourceRows) {
+    const player =
+      (slot && findRosterPlayerForLineupSlot(teamId, slot)) ||
+      findRosterForTmPlayer(teamId, tm) ||
+      findRosterPlayerForLineupSlot(teamId, tm);
+    if (!player?.id) {
+      missing.push(String(tm?.name || slot?.name || tm?.number || "?").trim() || "?");
+      continue;
+    }
+    if (seen.has(player.id)) continue;
+    seen.add(player.id);
+    const tag = suggestClubPosTagFromSs(tm, slot?.tag, player);
+    suggestions.push({ playerId: player.id, tag });
+  }
+  return { ok: Boolean(suggestions.length), eventId, suggestions, missing };
+}
+
+function clubFixturesInMwRange(teamId, from, to) {
+  const team = state().teams.find((t) => t.id === teamId);
+  const leagueId = team?.leagueId || leagueFilter;
+  return (state().matches ?? [])
+    .filter((m) => {
+      if (!m?.id || m.leagueId !== leagueId) return false;
+      if (m.homeTeamId !== teamId && m.awayTeamId !== teamId) return false;
+      const w = parseMwNumber(m.matchday);
+      return w >= from && w <= to;
+    })
+    .sort((a, b) => {
+      const wa = parseMwNumber(a.matchday) || 0;
+      const wb = parseMwNumber(b.matchday) || 0;
+      if (wa !== wb) return wa - wb;
+      return matchTimeSortKey(a.time) - matchTimeSortKey(b.time);
+    });
+}
+
+function readPosFetchMwRangeFromDom(root = document) {
+  const fromEl =
+    root.querySelector("[data-pos-fetch-from]") ||
+    root.querySelector("#posFetchMwFrom") ||
+    document.querySelector("#posFetchMwFrom");
+  const toEl =
+    root.querySelector("[data-pos-fetch-to]") ||
+    root.querySelector("#posFetchMwTo") ||
+    document.querySelector("#posFetchMwTo");
+  let from = Number(fromEl?.value ?? posFetchMwFrom);
+  let to = Number(toEl?.value ?? posFetchMwTo);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < 1 || from > 50 || to > 50) {
+    return { error: "Enter a valid MW range (1–50)" };
+  }
+  if (from > to) {
+    const tmp = from;
+    from = to;
+    to = tmp;
+  }
+  posFetchMwFrom = from;
+  posFetchMwTo = to;
+  return { from, to };
+}
+
+function autoPosTeamName(teamId) {
+  return state().teams.find((t) => t.id === teamId)?.name || teamId || "—";
+}
+
+function buildExistingPositionIndex() {
+  const map = new Map();
+  for (const row of state().playerMatchPositions || []) {
+    if (!row?.playerId || !row?.matchId) continue;
+    map.set(`${row.playerId}__${row.matchId}`, row);
+  }
+  return map;
+}
+
+function buildPlayersByIdMap() {
+  const map = new Map();
+  for (const p of state().players || []) map.set(p.id, p);
+  return map;
+}
+
+/**
+ * Extract review proposals for one club side without saving lineups or positions.
+ */
+async function extractAutoPosProposalsForClubMatch(match, teamId, { playerFilterIds = null } = {}) {
+  const eng = ppf();
+  if (!eng) return { ok: false, error: "PlayerPositionFetch module missing", proposals: [], eventId: "" };
+  if (typeof SofaScoreSync === "undefined") {
+    return { ok: false, error: "SofaScore sync module failed to load", proposals: [], eventId: "" };
+  }
+  const resolved = await resolveSsEventIdForMatch(match);
+  const eventId = resolved.eventId;
+  if (!eventId) return { ok: false, error: "No SofaScore match id", proposals: [], eventId: "" };
+  const parsed = await SofaScoreSync.fetchAndParseLineups(eventId);
+  if (resolved.entity?.homeTeam?.name) {
+    parsed.home.teamName = parsed.home.teamName || resolved.entity.homeTeam.name;
+    parsed.away.teamName = parsed.away.teamName || resolved.entity.awayTeam?.name || "";
+  }
+  const { homeSide, awaySide } = pairSsSidesToHomeAway(parsed, match.homeTeamId, match.awayTeamId);
+  const rawSide = teamId === match.homeTeamId ? homeSide : teamId === match.awayTeamId ? awaySide : null;
+  if (!rawSide) return { ok: false, error: "Club not on fixture", proposals: [], eventId };
+  const slotted = mapTmSideToLineupSlots(rawSide, teamId);
+  const starters = (slotted || []).map((slot, i) => {
+    const raw = (rawSide.players || [])[i] || {};
+    const minutes = Number(raw.minutesPlayed ?? raw.statistics?.minutesPlayed);
+    return {
+      ...slot,
+      tag: slot.tag,
+      playerId: slot.playerId || "",
+      unresolved: Boolean(slot.unresolved) || !slot.playerId,
+      minutesPlayed: Number.isFinite(minutes) ? minutes : null,
+      position: raw.position || "",
+      sofaPlayerId: raw.playerId || 0,
+    };
+  });
+  const substitutes = (rawSide.substitutes || []).map((tm) => {
+    const roster = findRosterForTmPlayer(teamId, tm);
+    const minutes = Number(tm.minutesPlayed ?? tm.statistics?.minutesPlayed);
+    return {
+      name: tm.name || "",
+      sourceName: tm.name || "",
+      number: tm.number || "",
+      playerId: roster && !roster._ambiguous ? roster.id : "",
+      unresolved: Boolean(!roster || roster._ambiguous),
+      minutesPlayed: Number.isFinite(minutes) ? minutes : null,
+      position: tm.position || "",
+      substitute: true,
+    };
+  });
+  const sidePrepared = {
+    formation: rawSide.formation || "",
+    placementConfidence: rawSide.placementConfidence || "unresolved-role-fallback",
+    placementNote: rawSide.placementNote || "",
+    players: starters,
+    substitutes,
+  };
+  const existingByKey = buildExistingPositionIndex();
+  const playersById = buildPlayersByIdMap();
+  const sideLabel = teamId === match.homeTeamId ? "home" : "away";
+  let proposals = eng.extractSideProposals({
+    match: { ...match, sofaScoreEventId: eventId },
+    teamId,
+    side: sidePrepared,
+    sideLabel,
+    playersById,
+    existingByKey,
+    playerFilterIds,
+    includeBench: true,
+  });
+  for (const p of proposals) {
+    p.opponentName = autoPosTeamName(p.opponentId);
+    p.clubName = autoPosTeamName(teamId);
+    if (autoPosHighOnly) p.selected = eng.shouldPreselect(p, { highOnly: true });
+  }
+  // Club/league: do not invent DNP for every absent roster player
+  return { ok: true, eventId, proposals, confirmed: Boolean(parsed.confirmed) };
+}
+
+function ensureAutoPosReviewHost() {
+  let host = document.getElementById("autoPosReviewHost");
+  if (host) return host;
+  host = document.createElement("div");
+  host.id = "autoPosReviewHost";
+  host.className = "auto-pos-review-host";
+  document.body.appendChild(host);
+  host.addEventListener("click", onAutoPosReviewClick);
+  host.addEventListener("change", onAutoPosReviewChange);
+  host.addEventListener("input", onAutoPosReviewInput);
+  return host;
+}
+
+function closeAutoPosReview() {
+  autoPosReviewOpen = false;
+  const host = document.getElementById("autoPosReviewHost");
+  if (host) {
+    host.innerHTML = "";
+    host.hidden = true;
+  }
+}
+
+function autoPosPosOptions(selected) {
+  const tags = [...MATCH_POSITION_TAGS];
+  const sel = String(selected || "").toUpperCase();
+  if (sel && !tags.includes(sel)) tags.unshift(sel);
+  return `<option value="">—</option>${tags
+    .map((t) => `<option value="${esc(t)}"${t === sel ? " selected" : ""}>${esc(t)}</option>`)
+    .join("")}`;
+}
+
+function renderAutoPosReview() {
+  const host = ensureAutoPosReviewHost();
+  const rev = autoPosReview;
+  if (!rev) {
+    host.innerHTML = "";
+    host.hidden = true;
+    autoPosReviewOpen = false;
+    return;
+  }
+  autoPosReviewOpen = true;
+  host.hidden = false;
+  const eng = ppf();
+  const filterId = rev.exceptionsOnly ? "exceptions" : rev.filter || "all";
+  const visible = eng
+    ? eng.filterProposals(rev.proposals, filterId, rev.query || "")
+    : rev.proposals;
+  const summary = eng ? eng.summarizeProposals(rev.proposals, {}) : {};
+  const freq = eng ? eng.groupFrequencyPreview(rev.proposals) : [];
+  const freqHtml = freq.length
+    ? freq
+        .map((f) => {
+          const bits = Object.entries(f.counts || {})
+            .sort((a, b) => b[1] - a[1])
+            .map(([k, n]) => `${k}×${n}`)
+            .join(" · ");
+          return `<li><strong>${esc(f.playerName)}</strong> · ${f.total} recorded positioned · ${esc(bits)}</li>`;
+        })
+        .join("")
+    : `<li class="admin-muted">No selected / protected positioned appearances yet</li>`;
+  const missingHtml = rev.missingWeeks?.length
+    ? `<p class="auto-pos-review__warn" role="status">Local calendar missing MW ${esc(rev.missingWeeks.join(", "))} in this range — not treated as DNP. Import fixtures via <strong>Matchweek</strong> first.</p>`
+    : "";
+  const failedHtml = (rev.failedFixtures || [])
+    .map(
+      (f) =>
+        `<li>${esc(f.matchday || f.matchId)} · ${esc(f.error || "failed")} <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-auto-pos-retry="${esc(f.matchId)}">Retry</button></li>`,
+    )
+    .join("");
+  const filters = [
+    ["all", "All"],
+    ["ready", "Ready to Save"],
+    ["review", "Needs Review"],
+    ["exceptions", "Exceptions"],
+    ["conflicts", "Conflicts"],
+    ["sub_unknown", "Sub · no position"],
+    ["unresolved", "Unresolved"],
+    ["unavailable", "Unavailable"],
+    ["recorded", "Already recorded"],
+  ]
+    .map(
+      ([id, label]) =>
+        `<button type="button" class="fv-filter__btn${(rev.exceptionsOnly ? "exceptions" : rev.filter) === id ? " is-active" : ""}" data-auto-pos-filter="${id}">${label}</button>`,
+    )
+    .join("");
+
+  const groupKey =
+    rev.groupBy === "player" ? (p) => p.playerName || p.playerId : rev.groupBy === "club" ? (p) => p.clubName || p.teamId : (p) => `MW ${p.matchweek || "?"}`;
+  const groups = new Map();
+  for (const p of visible) {
+    const k = groupKey(p);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(p);
+  }
+  let rowsHtml = "";
+  for (const [gk, rows] of groups) {
+    rowsHtml += `<div class="auto-pos-review__group"><h5 class="auto-pos-review__group-title">${esc(gk)} · ${rows.length}</h5>`;
+    for (const p of rows) {
+      const confClass = `is-conf-${p.confidence || "unavailable"}`;
+      const warn =
+        p.classification === "protected_manual"
+          ? "Protected manual"
+          : p.kind === "sub_no_position"
+            ? "Sub · position unknown"
+            : p.playerUnresolved
+              ? "Unresolved player"
+              : p.confidence === "medium"
+                ? "Inferred (medium)"
+                : "";
+      rowsHtml += `<div class="auto-pos-review__row ${confClass}${p.selected ? " is-selected" : ""}" data-auto-pos-id="${esc(p.id)}">
+        <label class="auto-pos-review__check"><input type="checkbox" data-auto-pos-select ${p.selected ? "checked" : ""} ${p.classification === "protected_manual" ? "disabled" : ""} /></label>
+        <div class="auto-pos-review__main">
+          <div class="auto-pos-review__title"><strong>${esc(p.playerName)}</strong> · ${esc(p.clubName || "")} · MW ${esc(p.matchweek)} vs ${esc(p.opponentName || "—")}</div>
+          <div class="auto-pos-review__meta admin-muted">${esc(p.participation)} ${p.minutesPlayed != null ? `· ${p.minutesPlayed}'` : ""} · ${esc(p.fixtureDate || "")}</div>
+          <div class="auto-pos-review__pos">
+            <span>Existing: <strong>${esc(p.existing?.position || p.existing?.status || "—")}</strong>${p.existing?.source ? ` (${esc(p.existing.source)})` : ""}</span>
+            <label>Proposed
+              <select class="mw-select" data-auto-pos-tag ${p.classification === "protected_manual" ? "disabled" : ""}>${autoPosPosOptions(p.proposedPosition)}</select>
+            </label>
+            <span class="auto-pos-review__conf" title="${esc(p.confidenceReason || "")}">${esc(p.confidence)}${p.confidence === "medium" ? " · inferred" : ""}</span>
+            ${warn ? `<span class="auto-pos-review__badge">${esc(warn)}</span>` : ""}
+          </div>
+          <details class="auto-pos-review__evidence"><summary>Evidence</summary><pre>${esc(JSON.stringify(p.evidence || {}, null, 0))}</pre><p>${esc(p.confidenceReason || "")}</p></details>
+        </div>
+        <div class="auto-pos-review__actions">
+          ${p.eventId ? `<a class="mw-btn-ghost mw-btn-ghost--sm" href="https://www.sofascore.com/event/${esc(p.eventId)}" target="_blank" rel="noopener">Sofascore</a>` : ""}
+          <button type="button" class="mw-btn-ghost mw-btn-ghost--sm" data-auto-pos-skip>Skip</button>
+        </div>
+      </div>`;
+    }
+    rowsHtml += `</div>`;
+  }
+  if (!visible.length) rowsHtml = `<p class="admin-muted">No rows in this filter.</p>`;
+
+  host.innerHTML = `
+    <div class="auto-pos-review" role="dialog" aria-modal="true" aria-labelledby="autoPosReviewTitle">
+      <div class="auto-pos-review__panel">
+        <header class="auto-pos-review__head">
+          <div>
+            <p class="auto-pos-review__eyebrow">Automated position fetch · Sofascore</p>
+            <h3 id="autoPosReviewTitle">${esc(rev.mode)} · MW ${rev.from}–${rev.to} · ${esc(rev.fetchMode)}</h3>
+            <p class="admin-muted mb-0">${esc(rev.progress || "")}</p>
+          </div>
+          <button type="button" class="mw-btn-ghost" data-auto-pos-close>Close</button>
+        </header>
+        ${missingHtml}
+        <div class="auto-pos-review__summary">
+          <span><strong>${rev.fixturesDiscovered}</strong> fixtures in calendar</span>
+          <span><strong>${rev.fixturesFetched}</strong> fetched</span>
+          <span><strong>${rev.skippedComplete?.length || 0}</strong> skipped (complete)</span>
+          <span><strong>${rev.failedFixtures?.length || 0}</strong> failed</span>
+          <span><strong>${summary.selectedCount || 0}</strong> selected</span>
+          <span><strong>${summary.conflicts || 0}</strong> conflicts</span>
+          <span><strong>${summary.subNoPosition || 0}</strong> subs w/o position</span>
+        </div>
+        <div class="auto-pos-review__freq"><p class="admin-muted mb-1">Proposed recorded positioned appearances (selected + protected; not official apps)</p><ul>${freqHtml}</ul></div>
+        <div class="auto-pos-review__toolbar">
+          <div class="fv-filter" role="tablist">${filters}</div>
+          <input class="mw-input auto-pos-review__search" type="search" placeholder="Search player, opponent, MW…" data-auto-pos-query value="${esc(rev.query || "")}" />
+          <div class="auto-pos-review__bulk">
+            <button type="button" class="mw-btn-ghost players-auto-btn" data-auto-pos-bulk="ready">Select Ready</button>
+            <button type="button" class="mw-btn-ghost players-auto-btn" data-auto-pos-bulk="high_only">High only</button>
+            <button type="button" class="mw-btn-ghost players-auto-btn" data-auto-pos-bulk="high_medium">High + Medium</button>
+            <button type="button" class="mw-btn-ghost players-auto-btn" data-auto-pos-bulk="deselect_all">Deselect all</button>
+            <button type="button" class="mw-btn-ghost players-auto-btn" data-auto-pos-bulk="skip_unresolved">Skip unresolved</button>
+            <button type="button" class="mw-btn-ghost players-auto-btn" data-auto-pos-exceptions>${rev.exceptionsOnly ? "Show all" : "Exceptions only"}</button>
+            <label class="auto-pos-review__group-lab">Group
+              <select class="mw-select" data-auto-pos-groupby>
+                <option value="matchweek"${rev.groupBy === "matchweek" ? " selected" : ""}>Matchweek</option>
+                <option value="player"${rev.groupBy === "player" ? " selected" : ""}>Player</option>
+                <option value="club"${rev.groupBy === "club" ? " selected" : ""}>Club</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        ${failedHtml ? `<div class="auto-pos-review__failed"><p><strong>Failed fixtures</strong></p><ul>${failedHtml}</ul></div>` : ""}
+        <div class="auto-pos-review__list">${rowsHtml}</div>
+        <footer class="auto-pos-review__foot">
+          <p class="admin-muted mb-0">Nothing is saved until you confirm. Manual records stay protected. Does not write full match lineups.</p>
+          <button type="button" class="mw-btn-primary" data-auto-pos-save>Save selected positions</button>
+        </footer>
+      </div>
+    </div>`;
+}
+
+function onAutoPosReviewClick(e) {
+  const t = e.target;
+  if (!(t instanceof Element)) return;
+  if (t.closest("[data-auto-pos-close]")) {
+    closeAutoPosReview();
+    return;
+  }
+  const bulk = t.closest("[data-auto-pos-bulk]")?.getAttribute("data-auto-pos-bulk");
+  if (bulk && autoPosReview && ppf()) {
+    autoPosReview.proposals = ppf().applyBulkSelection(autoPosReview.proposals, bulk, {
+      highOnly: bulk === "high_only",
+    });
+    renderAutoPosReview();
+    return;
+  }
+  if (t.closest("[data-auto-pos-exceptions]") && autoPosReview) {
+    autoPosReview.exceptionsOnly = !autoPosReview.exceptionsOnly;
+    if (autoPosReview.exceptionsOnly) autoPosReview.filter = "exceptions";
+    else autoPosReview.filter = "all";
+    renderAutoPosReview();
+    return;
+  }
+  const filter = t.closest("[data-auto-pos-filter]")?.getAttribute("data-auto-pos-filter");
+  if (filter && autoPosReview) {
+    autoPosReview.filter = filter;
+    autoPosReview.exceptionsOnly = filter === "exceptions";
+    renderAutoPosReview();
+    return;
+  }
+  const retryId = t.closest("[data-auto-pos-retry]")?.getAttribute("data-auto-pos-retry");
+  if (retryId) {
+    retryAutoPosFixture(retryId);
+    return;
+  }
+  const row = t.closest("[data-auto-pos-id]");
+  if (row && t.closest("[data-auto-pos-skip]") && autoPosReview) {
+    const id = row.getAttribute("data-auto-pos-id");
+    const p = autoPosReview.proposals.find((x) => x.id === id);
+    if (p) p.selected = false;
+    renderAutoPosReview();
+    return;
+  }
+  if (t.closest("[data-auto-pos-save]")) {
+    saveAutoPosSelected();
+  }
+}
+
+function onAutoPosReviewChange(e) {
+  const t = e.target;
+  if (!(t instanceof Element) || !autoPosReview) return;
+  if (t.matches("[data-auto-pos-groupby]")) {
+    autoPosReview.groupBy = t.value || "matchweek";
+    renderAutoPosReview();
+    return;
+  }
+  const row = t.closest("[data-auto-pos-id]");
+  if (!row) return;
+  const id = row.getAttribute("data-auto-pos-id");
+  const p = autoPosReview.proposals.find((x) => x.id === id);
+  if (!p) return;
+  if (t.matches("[data-auto-pos-select]")) {
+    p.selected = t.checked;
+    return;
+  }
+  if (t.matches("[data-auto-pos-tag]")) {
+    p.proposedPosition = String(t.value || "").toUpperCase();
+    if (p.proposedPosition) {
+      p.proposedStatus = "played";
+      p.kind = "starter_with_position";
+      p.blocked = false;
+      p.confidence = p.confidence === "unavailable" ? "medium" : p.confidence;
+      p.confidenceReason = (p.confidenceReason || "") + " · Owner-adjusted position";
+      if (p.classification !== "protected_manual") p.selected = true;
+    } else if (p.kind === "sub_no_position") {
+      p.proposedStatus = "";
+      p.selected = false;
+    }
+    renderAutoPosReview();
+  }
+}
+
+function onAutoPosReviewInput(e) {
+  const t = e.target;
+  if (!(t instanceof Element) || !autoPosReview) return;
+  if (t.matches("[data-auto-pos-query]")) {
+    autoPosReview.query = t.value || "";
+    renderAutoPosReview();
+  }
+}
+
+async function retryAutoPosFixture(matchId) {
+  if (!autoPosReview) return;
+  const match = state().matches.find((m) => m.id === matchId);
+  if (!match) return toast("Fixture not found");
+  autoPosReview.failedFixtures = (autoPosReview.failedFixtures || []).filter((f) => f.matchId !== matchId);
+  const teamIds =
+    autoPosReview.mode === "league"
+      ? [match.homeTeamId, match.awayTeamId]
+      : [autoPosReview.teamId].filter(Boolean);
+  const playerFilter =
+    autoPosReview.mode === "player" && autoPosReview.playerId
+      ? new Set([autoPosReview.playerId])
+      : null;
+  try {
+    for (const teamId of teamIds) {
+      const result = await extractAutoPosProposalsForClubMatch(match, teamId, { playerFilterIds: playerFilter });
+      if (!result.ok) throw new Error(result.error || "Retry failed");
+      autoPosReview.proposals = autoPosReview.proposals.filter(
+        (p) => !(p.matchId === matchId && p.teamId === teamId),
+      );
+      autoPosReview.proposals.push(...result.proposals);
+      if (result.eventId) autoPosReview.eventIdsPendingSave.set(matchId, result.eventId);
+    }
+    autoPosReview.fixturesFetched += 1;
+    toast("Fixture retried — review updated");
+    renderAutoPosReview();
+  } catch (err) {
+    autoPosReview.failedFixtures.push({ matchId, matchday: match.matchday, error: err?.message || String(err) });
+    toast(err?.message || "Retry failed");
+    renderAutoPosReview();
+  }
+}
+
+function saveAutoPosSelected() {
+  const eng = ppf();
+  if (!autoPosReview || !eng) return toast("Nothing to save");
+  const selected = autoPosReview.proposals.filter((p) => p.selected);
+  if (!selected.length) return toast("Select at least one record");
+  const writes = [];
+  let invalid = 0;
+  let protectedSkip = 0;
+  let matchSkip = 0;
+  for (const p of selected) {
+    if (p.classification === "protected_manual") {
+      protectedSkip += 1;
+      continue;
+    }
+    if (p.classification === "existing_match") {
+      matchSkip += 1;
+      continue;
+    }
+    // Owner-assigned position on a sub is allowed
+    if (p.proposedStatus === "played" && p.proposedPosition) {
+      const rec = eng.toPersistableRecord(
+        { ...p, proposedStatus: "played", blocked: false, kind: "starter_with_position" },
+        { source: "fetched" },
+      );
+      if (rec) writes.push(rec);
+      else invalid += 1;
+      continue;
+    }
+    if (p.kind === "confirmed_dnp" || p.proposedStatus === "dnp") {
+      const rec = eng.toPersistableRecord({ ...p, proposedStatus: "dnp", kind: "confirmed_dnp", blocked: false }, {
+        source: "fetched",
+      });
+      if (rec) writes.push(rec);
+      else invalid += 1;
+      continue;
+    }
+    invalid += 1;
+  }
+  if (!writes.length) {
+    return toast(
+      `Nothing valid to save (${protectedSkip} protected, ${matchSkip} already matched, ${invalid} invalid)`,
+    );
+  }
+  let written = 0;
+  try {
+    written = FCDataStore.upsertPlayerMatchPositions(writes);
+    // Persist resolved event ids only on successful save (not during fetch)
+    for (const [matchId, eventId] of autoPosReview.eventIdsPendingSave || []) {
+      const match = state().matches.find((m) => m.id === matchId);
+      if (match && eventId && !match.sofaScoreEventId) {
+        FCDataStore.upsertMatch({ ...match, sofaScoreEventId: String(eventId) });
+      }
+    }
+    syncToAppArrays();
+  } catch (err) {
+    toast(err?.message || "Save failed — review kept open");
+    return;
+  }
+  toast(
+    `Saved ${written} · protected skipped ${protectedSkip} · matched skipped ${matchSkip} · invalid ${invalid} · remaining open ${(autoPosReview.proposals.length || 0) - selected.length}`,
+  );
+  closeAutoPosReview();
+  autoPosReview = null;
+  renderPanel();
+}
+
+async function runAutomatedPositionFetch({
+  mode,
+  teamId = "",
+  playerId = "",
+  leagueId = "",
+  from,
+  to,
+  fetchMode = "missing",
+  highOnly = false,
+  triggerBtn = null,
+}) {
+  if (!ppf()) return toast("PlayerPositionFetch module failed to load");
+  if (typeof SofaScoreSync === "undefined") return toast("SofaScore sync module failed to load");
+  if (!SofaScoreSync.isLocalProxyHost?.()) {
+    return toast("Run serve.bat locally — SofaScore fetch needs the local server proxy");
+  }
+  const lid = leagueId || leagueFilter;
+  if (!lid) return toast("Choose a competition first");
+  if (mode === "club" && !teamId) return toast("Choose a club first");
+  if (mode === "player" && !playerId) return toast("Open a player first");
+
+  const discovered = ppf().discoverFixtures({
+    matches: state().matches || [],
+    leagueId: lid,
+    teamId: mode === "league" ? "" : teamId,
+    from,
+    to,
+  });
+  let fixtures = discovered.fixtures;
+  if (mode === "player" && playerId) {
+    const player = state().players.find((p) => p.id === playerId);
+    // Include historical club fixtures from existing position rows + current club calendar
+    const histTeamIds = new Set(
+      (state().playerMatchPositions || [])
+        .filter((r) => r.playerId === playerId && r.teamId)
+        .map((r) => r.teamId),
+    );
+    if (player?.teamId) histTeamIds.add(player.teamId);
+    fixtures = (state().matches || []).filter((m) => {
+      if (m.leagueId !== lid) return false;
+      const mw = ppf().parseMatchweek(m);
+      if (mw < from || mw > to) return false;
+      return histTeamIds.has(m.homeTeamId) || histTeamIds.has(m.awayTeamId);
+    });
+    // Prefer fixtures that involve a team the player has records for, else current club
+    fixtures = fixtures.filter((m) => m.homeTeamId === teamId || m.awayTeamId === teamId || histTeamIds.has(m.homeTeamId) || histTeamIds.has(m.awayTeamId));
+    // Deduplicate and prefer current-club side when both somehow appear
+    const byId = new Map();
+    for (const m of fixtures) byId.set(m.id, m);
+    fixtures = [...byId.values()].sort((a, b) => ppf().parseMatchweek(a) - ppf().parseMatchweek(b));
+  }
+
+  if (!fixtures.length) {
+    const miss = discovered.missingWeeks?.length
+      ? ` Missing local MW: ${discovered.missingWeeks.join(", ")}. Import via Matchweek.`
+      : "";
+    return toast(`No fixtures in local calendar for MW ${from}–${to}.${miss}`);
+  }
+
+  const existingByKey = buildExistingPositionIndex();
+  const rosterIds =
+    mode === "club"
+      ? new Set((state().players || []).filter((p) => p.teamId === teamId).map((p) => p.id))
+      : mode === "player"
+        ? new Set([playerId])
+        : new Set((state().players || []).filter((p) => state().teams.find((t) => t.id === p.teamId)?.leagueId === lid).map((p) => p.id));
+
+  const skippedComplete = [];
+  const toFetch = [];
+  const allPositions = state().playerMatchPositions || [];
+  for (const match of fixtures) {
+    if (fetchMode === "recheck") {
+      toFetch.push(match);
+      continue;
+    }
+    if (mode === "player") {
+      const needs = !ppf().isCompletePositionRecord(existingByKey.get(`${playerId}__${match.id}`));
+      if (needs) toFetch.push(match);
+      else skippedComplete.push({ matchId: match.id, matchday: match.matchday });
+      continue;
+    }
+    // Club / league: skip fixtures already covered by fetched/lineup XI evidence.
+    // Do not require every unused squad member to have a DNP row.
+    if (mode === "club") {
+      const covered = ppf().clubFixtureAlreadyCovered?.(match.id, teamId, allPositions);
+      if (covered) skippedComplete.push({ matchId: match.id, matchday: match.matchday });
+      else toFetch.push(match);
+      continue;
+    }
+    // League: fetch if either side still lacks coverage
+    const homeCovered = ppf().clubFixtureAlreadyCovered?.(match.id, match.homeTeamId, allPositions);
+    const awayCovered = ppf().clubFixtureAlreadyCovered?.(match.id, match.awayTeamId, allPositions);
+    if (homeCovered && awayCovered) skippedComplete.push({ matchId: match.id, matchday: match.matchday });
+    else toFetch.push(match);
+  }
+
+  const uniqueCount = toFetch.length;
+  const workloadNote =
+    mode === "league" && uniqueCount > 12
+      ? `\n\nLarge league workload: ${uniqueCount} fixtures. Continue?`
+      : "";
+  if (
+    !confirm(
+      `Fetch Sofascore positions (${mode}) for MW ${from}–${to}?\n\n` +
+        `Local fixtures: ${fixtures.length}\n` +
+        `To fetch: ${uniqueCount}\n` +
+        `Already complete (skip): ${skippedComplete.length}\n` +
+        `Missing local weeks: ${discovered.missingWeeks.join(", ") || "none"}\n` +
+        `Mode: ${fetchMode === "recheck" ? "Recheck existing" : "Missing only"}\n` +
+        `Nothing is saved until you review and confirm.` +
+        workloadNote,
+    )
+  ) {
+    return;
+  }
+
+  const prev = triggerBtn?.textContent || "Fetch positions";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Fetching…";
+  }
+
+  autoPosReview = {
+    mode,
+    leagueId: lid,
+    teamId,
+    playerId,
+    from,
+    to,
+    fetchMode,
+    highOnly,
+    proposals: [],
+    failedFixtures: [],
+    skippedComplete,
+    missingWeeks: discovered.missingWeeks || [],
+    fixturesDiscovered: fixtures.length,
+    fixturesFetched: 0,
+    filter: "exceptions",
+    query: "",
+    groupBy: mode === "player" ? "matchweek" : "player",
+    exceptionsOnly: true,
+    progress: "Starting…",
+    cancelled: false,
+    eventIdsPendingSave: new Map(),
+  };
+  renderAutoPosReview();
+
+  const lineupCache = new Map();
+  try {
+    for (let i = 0; i < toFetch.length; i++) {
+      if (autoPosReview?.cancelled) break;
+      const match = toFetch[i];
+      const mw = ppf().parseMatchweek(match) || "?";
+      autoPosReview.progress = `Fetching MW ${mw} (${i + 1}/${toFetch.length})…`;
+      if (triggerBtn) triggerBtn.textContent = `MW ${mw} (${i + 1}/${toFetch.length})…`;
+      renderAutoPosReview();
+      let teamIds;
+      if (mode === "league") {
+        teamIds = [match.homeTeamId, match.awayTeamId];
+      } else if (mode === "player") {
+        // Prefer the player's current club side when that club is on the fixture.
+        teamIds = [
+          teamId && (match.homeTeamId === teamId || match.awayTeamId === teamId)
+            ? teamId
+            : match.homeTeamId,
+        ];
+      } else {
+        teamIds = [teamId];
+      }
+      try {
+        const cacheKey = match.id;
+        for (const tid of [...new Set(teamIds)]) {
+          const playerFilter = mode === "player" ? new Set([playerId]) : null;
+          let result;
+          if (lineupCache.has(`${cacheKey}::${tid}`)) {
+            result = lineupCache.get(`${cacheKey}::${tid}`);
+          } else {
+            result = await extractAutoPosProposalsForClubMatch(match, tid, {
+              playerFilterIds: playerFilter,
+            });
+            lineupCache.set(`${cacheKey}::${tid}`, result);
+            if (i < toFetch.length - 1) await new Promise((r) => setTimeout(r, 900));
+          }
+          if (!result.ok) {
+            autoPosReview.failedFixtures.push({
+              matchId: match.id,
+              matchday: match.matchday,
+              error: result.error || "Fetch failed",
+            });
+            continue;
+          }
+          if (result.eventId) autoPosReview.eventIdsPendingSave.set(match.id, result.eventId);
+          autoPosReview.proposals.push(...result.proposals);
+        }
+        autoPosReview.fixturesFetched += 1;
+      } catch (err) {
+        console.warn("auto pos fetch", match.id, err);
+        autoPosReview.failedFixtures.push({
+          matchId: match.id,
+          matchday: match.matchday,
+          error: err?.message || String(err),
+        });
+      }
+    }
+    autoPosReview.progress = `Done · ${autoPosReview.proposals.length} proposals · ${autoPosReview.failedFixtures.length} failed`;
+    // Default view: exceptions first
+    autoPosReview.exceptionsOnly = true;
+    autoPosReview.filter = "exceptions";
+    renderAutoPosReview();
+    toast(
+      `Review ready · ${autoPosReview.proposals.length} proposals · ${autoPosReview.fixturesFetched} fixtures · ${skippedComplete.length} skipped complete`,
+    );
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prev;
+    }
+  }
+}
+
+async function fetchLeagueMatchPositionsMwRange() {
+  const fromEl = document.querySelector("#posLeagueFetchFrom");
+  const toEl = document.querySelector("#posLeagueFetchTo");
+  let from = Number(fromEl?.value ?? posFetchMwFrom);
+  let to = Number(toEl?.value ?? Math.min(posFetchMwTo, posFetchMwFrom + 2));
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < 1) {
+    return toast("Enter a valid MW range");
+  }
+  if (from > to) [from, to] = [to, from];
+  posFetchMwFrom = from;
+  posFetchMwTo = to;
+  return runAutomatedPositionFetch({
+    mode: "league",
+    leagueId: leagueFilter,
+    from,
+    to,
+    fetchMode: autoPosFetchMode,
+    highOnly: autoPosHighOnly,
+    triggerBtn: $("#btnFetchLeaguePosMwRange"),
+  });
+}
+
+async function fetchClubMatchPositionsMwRange(teamId) {
+  const range = readPosFetchMwRangeFromDom();
+  if (range.error) return toast(range.error);
+  const team = state().teams.find((t) => t.id === teamId);
+  return runAutomatedPositionFetch({
+    mode: "club",
+    teamId,
+    leagueId: team?.leagueId || leagueFilter,
+    from: range.from,
+    to: range.to,
+    fetchMode: autoPosFetchMode,
+    highOnly: autoPosHighOnly,
+    triggerBtn: $("#btnFetchClubPosMwRange"),
+  });
+}
+
+function suggestClubPosTagFromSs(tmPlayer, formationTag, rosterPlayer) {
+  const formTag = String(formationTag || "")
+    .trim()
+    .toUpperCase();
+  // Exact tactical tag from formation slot only — never invent from D/M/F or profile role.
+  if (formTag && formTag !== "D" && formTag !== "M" && formTag !== "F" && formTag !== "A") {
+    if (formTag === "G" || formTag === "GK") return "GK";
+    if (MATCH_POSITION_TAGS.includes(formTag) || formTag.length <= 3) return formTag;
+  }
+  void tmPlayer;
+  void rosterPlayer;
+  return "";
+}
+
+function ensureClubPosTagOption(posSel, tag) {
+  if (!posSel || !tag) return;
+  const exists = [...posSel.options].some((opt) => opt.value === tag);
+  if (!exists) {
+    const opt = document.createElement("option");
+    opt.value = tag;
+    opt.textContent = tag;
+    posSel.appendChild(opt);
+  }
+}
+
+async function fetchSofaScoreXiToClubPosBoard() {
+  const root = $("#clubMatchPosBoard");
+  if (!root) return;
+  if (typeof SofaScoreSync === "undefined") return toast("SofaScore sync module failed to load");
+  if (!SofaScoreSync.isLocalProxyHost?.()) {
+    return toast("Run serve.bat locally — SofaScore fetch needs the local server proxy");
+  }
+  const matchId = root.getAttribute("data-club-pos-match") || phase9dContext?.matchId || "";
+  const teamId = root.getAttribute("data-club-pos-team") || phase9dContext?.teamId || "";
+  const match = state().matches.find((m) => m.id === matchId);
+  if (!match || !teamId) return toast("Fixture or club missing");
+
+  const btn = $("#btnFetchClubPosSsXi");
+  const prevLabel = btn?.textContent || "Fetch SofaScore XI";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Fetching…";
+  }
+  try {
+    const result = await fetchSsXiSuggestionsForClubMatch(match, teamId);
+    if (!result.ok) {
+      return toast(result.error || "SofaScore XI found, but no names matched this roster");
+    }
+    let marked = 0;
+    let suggested = 0;
+    for (const { playerId, tag } of result.suggestions) {
+      const row = root.querySelector(`[data-club-pos-player="${CSS.escape(playerId)}"]`);
+      if (!row) continue;
+      const statusSel = row.querySelector("[data-club-pos-status]");
+      const posSel = row.querySelector("[data-club-pos-tag]");
+      if (!statusSel) continue;
+      statusSel.value = "played";
+      if (posSel && !posSel.value && tag) {
+        ensureClubPosTagOption(posSel, tag);
+        posSel.value = tag;
+        suggested += 1;
+      }
+      placeClubMatchPosRow(row);
+      marked += 1;
+    }
+    if (!marked) return toast("Matched players are not on this board");
+
+    if (!match.sofaScoreEventId && result.eventId) {
+      FCDataStore.upsertMatch({ ...match, sofaScoreEventId: String(result.eventId) });
+      syncToAppArrays();
+    }
+
+    markClubMatchPosDirty(true);
+    const bits = [`${marked} marked Played`];
+    if (suggested) bits.push(`${suggested} position${suggested === 1 ? "" : "s"} suggested`);
+    if (result.missing?.length) bits.push(`${result.missing.length} unmatched`);
+    toast(`SofaScore XI · ${bits.join(" · ")}. Review tags, then Save.`);
+    root
+      .querySelector(".club-match-pos__row.is-need-pos, .club-match-pos__row.is-played")
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+  } catch (err) {
+    toast(err?.message || "SofaScore lineup fetch failed");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+    }
+  }
+}
+
+async function fetchPlayerMatchPosSsRange() {
+  const root = $("#playerMatchPositions");
+  if (!root) return;
+  const playerId = $("#playerEditId")?.value || "";
+  const player = playerId ? state().players.find((p) => p.id === playerId) : null;
+  if (!player?.teamId) return toast("Open a player first");
+  const range = readPosFetchMwRangeFromDom(root);
+  if (range.error) return toast(range.error);
+  return runAutomatedPositionFetch({
+    mode: "player",
+    playerId: player.id,
+    teamId: player.teamId,
+    leagueId: state().teams.find((t) => t.id === player.teamId)?.leagueId || leagueFilter,
+    from: range.from,
+    to: range.to,
+    fetchMode: autoPosFetchMode,
+    highOnly: autoPosHighOnly,
+    triggerBtn: root.querySelector("[data-pos-fetch-range-btn]"),
+  });
+}
+
 function bindClubMatchPosBoard() {
   const root = $("#clubMatchPosBoard");
   if (!root) return;
@@ -19309,6 +23518,9 @@ function bindClubMatchPosBoard() {
     if (filterInput) filterInput.value = "";
     applyClubMatchPosSearch(root);
     filterInput?.focus();
+  });
+  $("#btnFetchClubPosSsXi")?.addEventListener("click", () => {
+    fetchSofaScoreXiToClubPosBoard();
   });
   $("#btnSaveClubMatchPositions")?.addEventListener("click", saveClubMatchPositionsFromDom);
   $("#btnClearPhase9dContext")?.addEventListener("click", () => {
@@ -19344,14 +23556,10 @@ function navigatePlayersToMatchweekFixture(matchId, { playerId = "", teamId = ""
   setLeagueMatchweekContext(built.context.leagueId, built.context.matchweek);
   matchEditId = built.context.matchId;
   mwFixturesView = "matches";
-  activeTab = "league";
+  activeTab = "players";
   renderNav();
   renderPanel();
-  requestAnimationFrame(() => {
-    document
-      .querySelector(`[data-match-id="${CSS.escape(built.context.matchId)}"]`)
-      ?.scrollIntoView({ behavior: "smooth", block: "center" });
-  });
+  toast("Matchweek lineup tools are not part of SquadCentral 2.0");
 }
 
 function playerPositionRecords() {
@@ -19437,6 +23645,49 @@ function matchPositionProgress(fixtures, playerId) {
   return { total: seen.size, recorded, played, dnp, unknown, open };
 }
 
+function matchTimeSortKey(timeLabel) {
+  const s = String(timeLabel ?? "").trim();
+  if (!s || s === "—") return 0;
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const t = Date.parse(s.slice(0, 10) + "T12:00:00");
+    return Number.isFinite(t) ? t : 0;
+  }
+  const months = {
+    jan: 1,
+    january: 1,
+    feb: 2,
+    february: 2,
+    mar: 3,
+    march: 3,
+    apr: 4,
+    april: 4,
+    may: 5,
+    jun: 6,
+    june: 6,
+    jul: 7,
+    july: 7,
+    aug: 8,
+    august: 8,
+    sep: 9,
+    sept: 9,
+    september: 9,
+    oct: 10,
+    october: 10,
+    nov: 11,
+    november: 11,
+    dec: 12,
+    december: 12,
+  };
+  const m = s.match(/(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?/);
+  if (!m) return 0;
+  const day = Number(m[1]);
+  const mon = months[String(m[2]).toLowerCase()];
+  const year = Number(m[3]) || tmMatchdaySeason || currentSeasonStartYear() || new Date().getFullYear();
+  if (!mon || !Number.isFinite(day)) return 0;
+  const t = Date.parse(`${year}-${String(mon).padStart(2, "0")}-${String(day).padStart(2, "0")}T12:00:00`);
+  return Number.isFinite(t) ? t : 0;
+}
+
 function playerMatchPositionFixtures(player) {
   const team = state().teams.find((t) => t.id === player.teamId);
   const leagueId = team?.leagueId || leagueFilter;
@@ -19452,12 +23703,16 @@ function playerMatchPositionFixtures(player) {
     list.push(m);
   }
   return list.sort((a, b) => {
-    const ta = String(a.time || "");
-    const tb = String(b.time || "");
-    if (ta && tb && ta !== tb) return ta.localeCompare(tb);
     const wa = parseMwNumber(a.matchday) || 0;
     const wb = parseMwNumber(b.matchday) || 0;
-    if (wa !== wb) return wa - wb;
+    if (wa !== wb) {
+      if (wa === 0) return 1;
+      if (wb === 0) return -1;
+      return wa - wb;
+    }
+    const da = matchTimeSortKey(a.time);
+    const db = matchTimeSortKey(b.time);
+    if (da !== db) return da - db;
     return String(a.id).localeCompare(String(b.id));
   });
 }
@@ -19565,39 +23820,17 @@ function renderPlayerProfileSummary(player) {
     return;
   }
   const team = state().teams.find((t) => t.id === player.teamId);
-  const records = playerPositionRecords().filter((r) => r.playerId === player.id);
-  const summary =
-    p9c()?.buildPlayerProfileSummary?.({
-      player,
-      records,
-      matches: state().matches ?? [],
-      teams: state().teams ?? [],
-      currentTeam: team,
-    }) || null;
-  if (!summary) {
-    el.hidden = true;
-    el.classList.add("admin-hidden");
-    el.innerHTML = "";
-    return;
-  }
-  const posTally = Object.entries(summary.positionCounts || {})
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .map(([tag, n]) => `${tag} ${n}`)
-    .join(" · ");
-  const recentHtml = (summary.recent || [])
-    .map((r) => {
-      const score = Array.isArray(r.score) ? `${r.score[0] ?? 0}–${r.score[1] ?? 0}` : "—";
-      return `<li><span class="player-profile-summary__recent-mw">${esc(r.matchday || "Match")}</span> <span class="player-profile-summary__recent-pos">${esc(r.position)}</span> <span class="admin-muted">${esc(score)}</span></li>`;
-    })
-    .join("");
-  const histClubs = (summary.historicalClubs || [])
-    .map((c) => esc(c.name))
-    .join(" · ");
-  const goalsLabel = summary.goalsAvailable ? String(summary.goals) : "—";
-  const assistsLabel = summary.goalsAvailable ? String(summary.assists) : "—";
-  const goalsTitle = summary.goalsAvailable
-    ? "From match goal events matched by player name"
-    : "No goal-event data in scope — not the same as zero";
+  const nationality = editPlayerHeaderNationality(player);
+  const counts =
+    typeof SquadDepth?.normalizePositionCounts === "function"
+      ? SquadDepth.normalizePositionCounts(player.positionCounts)
+      : player.positionCounts || {};
+  const posTally =
+    typeof SquadDepth?.formatCountsSummary === "function"
+      ? SquadDepth.formatCountsSummary(counts)
+      : Object.entries(counts)
+          .map(([tag, n]) => `${tag} ${n}`)
+          .join(" · ");
   el.innerHTML = `
     <div class="player-profile-summary__main">
       <div class="player-profile-summary__identity">
@@ -19605,28 +23838,17 @@ function renderPlayerProfileSummary(player) {
         <div>
           <p class="player-profile-summary__eyebrow">Player profile</p>
           <h4 class="player-profile-summary__name">
-            <span class="player-profile-summary__num">${esc(formatJerseyNumber(summary.number))}</span>
-            ${esc(stripCaptainSuffix(summary.name))}
-            ${summary.captain ? `<span class="player-roster-cap" title="Club captain">C</span>` : ""}
-            ${summary.flag ? `<span class="player-profile-summary__flag">${esc(summary.flag)}</span>` : ""}
+            <span class="player-profile-summary__num">${esc(formatJerseyNumber(player.number))}</span>
+            ${esc(stripCaptainSuffix(player.name))}
+            ${player.captain ? `<span class="player-roster-cap" title="Club captain">C</span>` : ""}
+            ${adminPlayerFlagHtml({ nationality })}
           </h4>
-          <p class="player-profile-summary__club">${esc(summary.clubName || "—")}${summary.nationality ? ` · ${esc(summary.nationality)}` : ""}</p>
-          <p class="player-profile-summary__role">${esc(summary.pos || "—")} · ${esc(summary.role || "—")}</p>
+          <p class="player-profile-summary__club">${esc(team?.name || "—")}${nationality ? ` · ${esc(nationality)}` : ""}</p>
+          <p class="player-profile-summary__role">${esc(player.pos || "—")} · ${esc(player.role || "—")}</p>
         </div>
       </div>
-      <div class="player-profile-summary__stats" aria-label="Player statistics">
-        <span class="player-profile-summary__stat"><span class="player-profile-summary__stat-label">Apps</span><span class="player-profile-summary__stat-val" title="Valid played + position only">${esc(summary.appearancesLabel)}</span></span>
-        <span class="player-profile-summary__stat" title="${esc(goalsTitle)}"><span class="player-profile-summary__stat-label">Goals</span><span class="player-profile-summary__stat-val">${esc(goalsLabel)}</span></span>
-        <span class="player-profile-summary__stat" title="${esc(goalsTitle)}"><span class="player-profile-summary__stat-label">Assists</span><span class="player-profile-summary__stat-val">${esc(assistsLabel)}</span></span>
-      </div>
     </div>
-    ${posTally ? `<p class="player-profile-summary__tally"><span class="admin-muted">Positions</span> ${esc(posTally)}</p>` : `<p class="player-profile-summary__tally admin-muted">No valid played positions yet</p>`}
-    ${histClubs ? `<p class="player-profile-summary__history"><span class="admin-muted">Also recorded at</span> ${histClubs}</p>` : ""}
-    ${
-      recentHtml
-        ? `<div class="player-profile-summary__recent"><span class="admin-muted">Recent played</span><ul>${recentHtml}</ul></div>`
-        : `<p class="player-profile-summary__recent admin-muted mb-0">No recent played activity</p>`
-    }
+    ${posTally ? `<p class="player-profile-summary__tally"><span class="admin-muted">Position counts</span> ${esc(posTally)}</p>` : `<p class="player-profile-summary__tally admin-muted">No manual position counts yet</p>`}
   `;
   el.hidden = false;
   el.classList.remove("admin-hidden");
@@ -19634,18 +23856,26 @@ function renderPlayerProfileSummary(player) {
 
 function renderPlayerMatchPositions() {
   const root = $("#playerMatchPositions");
-  if (!root) return;
   const playerId = $("#playerEditId")?.value || "";
   const player = playerId ? state().players.find((p) => p.id === playerId) : null;
   if (!player) {
-    root.hidden = true;
-    root.classList.add("admin-hidden");
-    root.innerHTML = "";
+    if (root) {
+      root.hidden = true;
+      root.classList.add("admin-hidden");
+      root.innerHTML = "";
+    }
     renderPlayerProfileSummary(null);
     playerMatchPosDirty = false;
     return;
   }
   renderPlayerProfileSummary(player);
+  if (root) {
+    root.hidden = true;
+    root.classList.add("admin-hidden");
+    root.innerHTML = "";
+  }
+  playerMatchPosDirty = false;
+  return;
   const team = state().teams.find((t) => t.id === player.teamId);
   const fixtures = playerMatchPositionFixtures(player);
   const progress = matchPositionProgress(fixtures, player.id);
@@ -19686,9 +23916,30 @@ function renderPlayerMatchPositions() {
           <span><strong>${progress.unknown}</strong> unknown</span>
           <span class="is-open-count"><strong>${progress.open}</strong> not recorded</span>
         </div>
-        ${tally ? `<span class="player-match-pos__tally">Positions · ${esc(tally)}</span>` : `<span class="player-match-pos__tally admin-muted">No valid played positions yet</span>`}
+        ${tally ? `<span class="player-match-pos__tally">Recorded positioned · ${esc(tally)}</span>` : `<span class="player-match-pos__tally admin-muted">No recorded positioned appearances yet</span>`}
       </div>
       <div class="player-match-pos__filters fv-filter" role="tablist" aria-label="Filter fixtures">${filterBtns}</div>
+      <div class="player-match-pos__fetch-range players-pos-fetch-range" data-player-pos-fetch-range>
+        <div class="players-pos-fetch-range__row">
+          <div class="mw-field mb-0">
+            <label for="posPlayerFetchFrom">From MW</label>
+            <input id="posPlayerFetchFrom" class="mw-input" type="number" min="1" max="50" step="1" data-pos-fetch-from value="${esc(posFetchMwFrom)}" />
+          </div>
+          <div class="mw-field mb-0">
+            <label for="posPlayerFetchTo">To MW</label>
+            <input id="posPlayerFetchTo" class="mw-input" type="number" min="1" max="50" step="1" data-pos-fetch-to value="${esc(posFetchMwTo)}" />
+          </div>
+          <div class="mw-field mb-0">
+            <label for="posFetchModePlayer">Mode</label>
+            <select id="posFetchModePlayer" class="mw-select" data-auto-pos-fetch-mode>
+              <option value="missing"${autoPosFetchMode === "missing" ? " selected" : ""}>Missing only</option>
+              <option value="recheck"${autoPosFetchMode === "recheck" ? " selected" : ""}>Recheck existing</option>
+            </select>
+          </div>
+          <button type="button" class="mw-btn-primary players-auto-btn" data-pos-fetch-range-btn title="Fetch Sofascore match positions for this player. Review then Save. Does not write full lineups.">Fetch match positions</button>
+        </div>
+        <p class="admin-muted mb-0" style="font-size:12px">Opens a review workspace — no auto-save. Missing local fixtures are reported, not treated as DNP. Position totals = recorded positioned appearances.</p>
+      </div>
       <div class="player-match-pos__bulk" data-pos-bulk>
         <div class="player-match-pos__bulk-picks" role="group" aria-label="Select fixtures">
           <button type="button" class="mw-btn-ghost players-auto-btn" id="btnPosTickAll">Select all visible</button>
@@ -19759,6 +24010,15 @@ function renderPlayerMatchPositions() {
   });
   bindMatchPositionBulk(root);
   applyPlayerMatchPosFilter(root);
+  root.querySelectorAll("[data-pos-fetch-from], [data-pos-fetch-to]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const n = Number(input.value);
+      if (!Number.isInteger(n)) return;
+      if (input.hasAttribute("data-pos-fetch-from") || input.id === "posPlayerFetchFrom") posFetchMwFrom = n;
+      else posFetchMwTo = n;
+    });
+  });
+  root.querySelector("[data-pos-fetch-range-btn]")?.addEventListener("click", () => fetchPlayerMatchPosSsRange());
   $("#btnSavePlayerPositions")?.addEventListener("click", savePlayerMatchPositionsFromDom);
   $("#btnResetOpenClubMatchPositions")?.addEventListener("click", () => resetClubMatchPositions(player.teamId));
   root.querySelectorAll("[data-open-mw-fixture]").forEach((btn) => {
@@ -20310,6 +24570,56 @@ function bindPlayerLineupSection() {
   });
 }
 
+const PLAYER_POSITION_COUNT_TAGS = ["GK", "CB", "LB", "RB", "DM", "CM", "AM", "LM", "RM", "LW", "RW", "CF"];
+
+function playerPositionCountFieldsHtml(counts = {}) {
+  const normalized =
+    typeof SquadDepth?.normalizePositionCounts === "function"
+      ? SquadDepth.normalizePositionCounts(counts)
+      : counts || {};
+  return PLAYER_POSITION_COUNT_TAGS.map((tag) => {
+    const n = Number(normalized[tag] || 0);
+    return `<label class="player-pos-count">
+      <span>${esc(tag)}</span>
+      <input class="mw-input" type="number" min="0" max="999" step="1" inputmode="numeric" data-pos-count="${esc(tag)}" value="${n > 0 ? n : ""}" placeholder="0" />
+      <button type="button" class="mw-btn-ghost player-pos-count__inc" data-pos-count-inc="${esc(tag)}" aria-label="Add one ${esc(tag)} appearance">+</button>
+    </label>`;
+  }).join("");
+}
+
+function readPlayerPositionCountsFromDom() {
+  const raw = {};
+  for (const input of $$("[data-pos-count]")) {
+    const tag = input.getAttribute("data-pos-count");
+    const n = Math.trunc(Number(input.value));
+    if (tag && Number.isFinite(n) && n > 0) raw[tag] = Math.min(999, n);
+  }
+  return typeof SquadDepth?.normalizePositionCounts === "function"
+    ? SquadDepth.normalizePositionCounts(raw)
+    : raw;
+}
+
+function writePlayerPositionCountsToDom(counts) {
+  const host = $("#playerPosCounts");
+  if (!host) return;
+  host.innerHTML = playerPositionCountFieldsHtml(counts);
+}
+
+function bindPlayerPositionCounts() {
+  const host = $("#playerPosCounts");
+  if (!host || host.dataset.bound === "1") return;
+  host.dataset.bound = "1";
+  host.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-pos-count-inc]");
+    if (!btn) return;
+    const tag = btn.getAttribute("data-pos-count-inc");
+    const input = host.querySelector(`[data-pos-count="${CSS.escape(tag)}"]`);
+    if (!input) return;
+    const next = Math.min(999, Math.max(0, Math.trunc(Number(input.value) || 0) + 1));
+    input.value = String(next);
+  });
+}
+
 function capturePlayerFormDraft() {
   return {
     editId: $("#playerEditId")?.value || "",
@@ -20326,6 +24636,7 @@ function capturePlayerFormDraft() {
     flagAuto: $("#playerFlag")?.dataset.auto || "",
     ig: $("#playerInstagram")?.value || "",
     club: $("#playerClub")?.value || "",
+    positionCounts: readPlayerPositionCountsFromDom(),
   };
 }
 
@@ -20342,7 +24653,8 @@ function playerFormIsDirty() {
       d.nat.trim() ||
       d.flag.trim() ||
       d.ig.trim() ||
-      d.club.trim(),
+      d.club.trim() ||
+      Object.keys(d.positionCounts || {}).length,
   );
 }
 
@@ -20384,6 +24696,94 @@ function restorePlayerFormDraft() {
   }
   if ($("#playerInstagram")) $("#playerInstagram").value = d.ig;
   if ($("#playerClub")) $("#playerClub").value = d.club;
+  writePlayerPositionCountsToDom(d.positionCounts || {});
+}
+
+function syncPlayerJerseyPick() {
+  const sel = $("#playerJerseyPick");
+  if (!sel) return;
+  const editId = $("#playerEditId")?.value || "";
+  const teamId = $("#playerTeam")?.value || "";
+  const player = editId ? state().players.find((p) => p.id === editId) : null;
+  sel.value = player && player.teamId === teamId ? player.id : "";
+}
+
+function resetPlayerAdminFormToAdd() {
+  if ($("#playerEditId")) $("#playerEditId").value = "";
+  const title = $("#playerFormTitle");
+  if (title) title.textContent = "Add player";
+  if ($("#playerNumber")) $("#playerNumber").value = "";
+  if ($("#playerName")) $("#playerName").value = "";
+  const pitch = $("#playerDisplayLastName");
+  if (pitch) {
+    pitch.value = "";
+    pitch.dataset.auto = "1";
+  }
+  if ($("#playerCaptain")) $("#playerCaptain").checked = false;
+  const pos = $("#playerPos");
+  if (pos) {
+    pos.value = "";
+    pos.dataset.touched = "";
+  }
+  if ($("#playerRole")) $("#playerRole").value = "";
+  if ($("#playerNat")) $("#playerNat").value = "";
+  const flagEl = $("#playerFlag");
+  if (flagEl) {
+    flagEl.value = "";
+    flagEl.dataset.auto = "1";
+  }
+  if ($("#playerInstagram")) $("#playerInstagram").value = "";
+  if ($("#playerClub")) $("#playerClub").value = "";
+  writePlayerPositionCountsToDom({});
+  playerLineupSession = null;
+  playerMatchPosDirty = false;
+  clubMatchPosDirty = false;
+  renderPlayerMatchPositions();
+  renderPlayerLineupSection();
+  setupPlayerFlagAuto();
+  refreshPlayerFormFieldHints();
+  syncPlayerJerseyPick();
+}
+
+function loadPlayerIntoAdminForm(p, { scroll = true } = {}) {
+  if (!p) return false;
+  const currentId = $("#playerEditId")?.value || "";
+  if (matchPosWorkspaceDirty() && currentId !== p.id) {
+    if (!confirm("You have unsaved match-position edits. Continue without saving?")) return false;
+    playerMatchPosDirty = false;
+    clubMatchPosDirty = false;
+  }
+  if (p.teamId) playerTeamFilter = p.teamId;
+  $("#playerEditId").value = p.id;
+  $("#playerFormTitle").textContent = "Edit player";
+  $("#playerTeam").value = p.teamId;
+  $("#playerNumber").value = hasJerseyNumber(p.number) ? p.number : "";
+  $("#playerName").value = stripCaptainSuffix(p.name);
+  if ($("#playerDisplayLastName")) {
+    $("#playerDisplayLastName").value = p.displayLastName ?? "";
+    $("#playerDisplayLastName").dataset.auto = p.displayLastName ? "0" : "1";
+  }
+  if ($("#playerCaptain")) $("#playerCaptain").checked = rosterPlayerIsCaptain(p);
+  $("#playerPos").value = ["GK", "DF", "MF", "FW"].includes(String(p.pos || "").toUpperCase())
+    ? String(p.pos).toUpperCase()
+    : "";
+  $("#playerPos").dataset.touched = $("#playerPos").value ? "1" : "";
+  $("#playerRole").value = p.role ?? "";
+  writePlayerPositionCountsToDom(p.positionCounts || {});
+  $("#playerNat").value = p.nationality ?? "";
+  if ($("#playerClub")) $("#playerClub").value = p.club ?? "";
+  if ($("#playerInstagram")) $("#playerInstagram").value = p.instagram ?? "";
+  const flagEl = $("#playerFlag");
+  if (flagEl) {
+    flagEl.value = p.flag ?? "";
+    flagEl.dataset.auto = p.flag ? "0" : "1";
+  }
+  setupPlayerFlagAuto();
+  refreshPlayerFormFieldHints();
+  openPlayerLineupSection(p);
+  syncPlayerJerseyPick();
+  if (scroll) $("#playerFormCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  return true;
 }
 
 function squadCaptainName(teamId, exceptId) {
@@ -20544,7 +24944,8 @@ function setupPlayerFlagAuto() {
   NationalityFlags.learnFromPlayers(state().players);
 
   const updatePreview = () => {
-    if (preview) preview.textContent = flag.value.trim() || "—";
+    if (preview) preview.innerHTML = adminPlayerFlagHtml({ nationality: nat.value.trim() });
+    refreshEditPlayerProfileSummary();
   };
 
   const applyFlagFromNationality = (force) => {
@@ -20568,13 +24969,13 @@ function setupPlayerFlagAuto() {
       hint.textContent = "Type nationality — flag fills automatically when known.";
       hint.classList.remove("player-flag-hint--warn");
     } else if (suggested && flag.dataset.auto === "1") {
-      hint.textContent = `Auto-filled ${suggested} — change flag manually anytime.`;
+      hint.textContent = "Auto-filled from nationality — change flag manually anytime.";
       hint.classList.remove("player-flag-hint--warn");
     } else if (suggested) {
-      hint.textContent = `Known: ${suggested} — click Fill or edit flag manually.`;
+      hint.textContent = "Known nationality — click Fill or edit flag manually.";
       hint.classList.remove("player-flag-hint--warn");
     } else {
-      hint.textContent = "Not in database — enter flag emoji manually (e.g. 🇮🇹).";
+      hint.textContent = "Not in database — enter flag manually if needed.";
       hint.classList.add("player-flag-hint--warn");
     }
   };
@@ -20707,9 +25108,428 @@ function bindPlayerRowTouchSort(tbody, persistOrder) {
   tbody.addEventListener("touchcancel", endTouch);
 }
 
+const BULK_POS_UNDO_KEY = "fc_bulk_pos_undo_v1";
+
+function readBulkPosUndo() {
+  if (bulkPosEntryUndo) return bulkPosEntryUndo;
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(BULK_POS_UNDO_KEY) || "null");
+    if (raw && raw.teamId && raw.previous && typeof raw.previous === "object") {
+      bulkPosEntryUndo = raw;
+      return bulkPosEntryUndo;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function writeBulkPosUndo(snapshot) {
+  bulkPosEntryUndo = snapshot;
+  try {
+    if (snapshot) sessionStorage.setItem(BULK_POS_UNDO_KEY, JSON.stringify(snapshot));
+    else sessionStorage.removeItem(BULK_POS_UNDO_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function bulkPosNormalizeCounts(raw) {
+  if (typeof SquadDepth?.normalizePositionCounts === "function") {
+    return SquadDepth.normalizePositionCounts(raw);
+  }
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
+}
+
+function bulkPosFormationTags(formation) {
+  const tags = getLineupFormationTags(formation);
+  return Array.isArray(tags) && tags.length === 11
+    ? tags.map((t) => String(t || "CM").toUpperCase())
+    : ["GK", "LB", "CB", "CB", "RB", "CM", "DM", "CM", "LW", "CF", "RW"];
+}
+
+function bulkPosEnsureState(teamId) {
+  const id = String(teamId || "");
+  if (!id) return;
+  if (bulkPosEntryTeamId !== id || !Array.isArray(bulkPosEntrySlots) || bulkPosEntrySlots.length !== 11) {
+    bulkPosEntryTeamId = id;
+    bulkPosEntryFormation = FORMATION_PRESETS.includes(bulkPosEntryFormation)
+      ? bulkPosEntryFormation
+      : "4-3-3";
+    bulkPosEntrySlots = bulkPosFormationTags(bulkPosEntryFormation).map((tag) => ({
+      tag,
+      playerId: "",
+    }));
+    bulkPosEntrySelected = 0;
+  }
+}
+
+function bulkPosApplyFormation(formation) {
+  const next = FORMATION_PRESETS.includes(formation) ? formation : "4-3-3";
+  const tags = bulkPosFormationTags(next);
+  const prev = Array.isArray(bulkPosEntrySlots) ? bulkPosEntrySlots : [];
+  bulkPosEntryFormation = next;
+  bulkPosEntrySlots = tags.map((tag, i) => ({
+    tag,
+    playerId: String(prev[i]?.playerId || ""),
+  }));
+}
+
+function bulkPosAssignedEntries(teamId) {
+  const roster = new Map(playersForTeam(teamId).map((p) => [p.id, p]));
+  const seen = new Set();
+  const rows = [];
+  for (let i = 0; i < (bulkPosEntrySlots || []).length; i++) {
+    const slot = bulkPosEntrySlots[i] || {};
+    const playerId = String(slot.playerId || "");
+    const tag = String(slot.tag || "").toUpperCase();
+    if (!playerId || !PLAYER_POSITION_COUNT_TAGS.includes(tag)) continue;
+    if (seen.has(playerId)) continue;
+    const player = roster.get(playerId);
+    if (!player) continue;
+    seen.add(playerId);
+    const counts = bulkPosNormalizeCounts(player.positionCounts);
+    const current = Number(counts[tag] || 0);
+    rows.push({
+      slotIndex: i,
+      player,
+      tag,
+      current,
+      next: Math.min(999, current + 1),
+    });
+  }
+  return rows;
+}
+
+function bulkPosPlayerOptionsHtml(teamId, selectedId, slotIndex) {
+  const used = new Set(
+    (bulkPosEntrySlots || [])
+      .map((s, i) => (i === slotIndex ? "" : String(s.playerId || "")))
+      .filter(Boolean),
+  );
+  const opts = [`<option value="">Select player</option>`];
+  for (const p of playersForTeam(teamId)) {
+    const id = String(p.id);
+    const disabled = used.has(id) ? " disabled" : "";
+    const sel = id === selectedId ? " selected" : "";
+    const num = hasJerseyNumber(p.number) ? `${formatJerseyNumber(p.number)} · ` : "";
+    opts.push(
+      `<option value="${esc(id)}"${sel}${disabled}>${esc(num + stripCaptainSuffix(p.name))}</option>`,
+    );
+  }
+  return opts.join("");
+}
+
+function bulkPosTagOptionsHtml(selected) {
+  return PLAYER_POSITION_COUNT_TAGS.map((tag) => {
+    const sel = tag === selected ? " selected" : "";
+    return `<option value="${esc(tag)}"${sel}>${esc(tag)}</option>`;
+  }).join("");
+}
+
+function bulkPosPitchHtml(teamId) {
+  const slots = bulkPosEntrySlots || [];
+  const lineup = slots.map((slot, i) => {
+    const player = slot.playerId ? state().players.find((p) => p.id === slot.playerId) : null;
+    return {
+      tag: slot.tag,
+      name: player ? stripCaptainSuffix(player.name) : "",
+      number: player?.number ?? "",
+      slotIndex: i,
+    };
+  });
+  const rows =
+    typeof buildFormationRows === "function"
+      ? buildFormationRows(bulkPosEntryFormation, lineup)
+      : [lineup.slice(0, 1), lineup.slice(1)];
+  const rowCount = rows.length || 1;
+  const tokens = rows
+    .map((row, r) =>
+      row
+        .map((item, c) => {
+          const slotIndex = Number(item.slotIndex);
+          const slot = slots[slotIndex] || {};
+          const player = slot.playerId ? state().players.find((p) => p.id === slot.playerId) : null;
+          const counts = player ? bulkPosNormalizeCounts(player.positionCounts) : {};
+          const current = player ? Number(counts[slot.tag] || 0) : 0;
+          const pos =
+            typeof pitchTokenPercents === "function"
+              ? pitchTokenPercents(r, rowCount, c, row.length)
+              : { left: 50, top: 50 };
+          const label = player
+            ? typeof lineupShortName === "function"
+              ? lineupShortName(player.name)
+              : stripCaptainSuffix(player.name)
+            : "Select";
+          const selected = slotIndex === bulkPosEntrySelected ? " is-selected" : "";
+          const filled = player ? " is-filled" : "";
+          return `<button type="button" class="bulk-pos-slot${selected}${filled}" data-bulk-slot="${slotIndex}" style="left:${pos.left.toFixed(1)}%;top:${pos.top.toFixed(1)}%">
+            <span class="bulk-pos-slot__tag">${esc(slot.tag || "—")}</span>
+            <span class="bulk-pos-slot__name">${esc(label)}</span>
+            <span class="bulk-pos-slot__count">${player ? `${current}→${Math.min(999, current + 1)}` : "—"}</span>
+          </button>`;
+        })
+        .join(""),
+    )
+    .join("");
+  const markings = typeof pitchMarkingsSvg === "function" ? pitchMarkingsSvg() : "";
+  return `<div class="bulk-pos-pitch-wrap"><div class="pitch bulk-pos-pitch">${markings}<div class="pitch-players">${tokens}</div></div></div>`;
+}
+
+function bulkPositionEntryPanelHtml(teamId) {
+  if (!bulkPosEntryOpen || !teamId) return "";
+  bulkPosEnsureState(teamId);
+  const selected = bulkPosEntrySlots[bulkPosEntrySelected] || bulkPosEntrySlots[0] || { tag: "GK", playerId: "" };
+  const selectedPlayer = selected.playerId
+    ? playersForTeam(teamId).find((p) => p.id === selected.playerId)
+    : null;
+  const selectedCounts = selectedPlayer ? bulkPosNormalizeCounts(selectedPlayer.positionCounts) : {};
+  const selectedCurrent = selectedPlayer ? Number(selectedCounts[selected.tag] || 0) : 0;
+  const assigned = bulkPosAssignedEntries(teamId);
+  const undo = readBulkPosUndo();
+  const canUndo = Boolean(undo && undo.teamId === teamId);
+  const preview = assigned.length
+    ? `<ul class="bulk-pos-preview__list">${assigned
+        .map(
+          (row) =>
+            `<li><strong>${esc(stripCaptainSuffix(row.player.name))}</strong> · ${esc(row.tag)} ${row.current} → ${row.next} <span class="admin-muted">(+1)</span></li>`,
+        )
+        .join("")}</ul>`
+    : `<p class="admin-muted mb-0">Select players on the pitch to preview +1 increments.</p>`;
+  const slotRows = (bulkPosEntrySlots || [])
+    .map((slot, i) => {
+      const player = slot.playerId ? playersForTeam(teamId).find((p) => p.id === slot.playerId) : null;
+      const counts = player ? bulkPosNormalizeCounts(player.positionCounts) : {};
+      const current = player ? Number(counts[slot.tag] || 0) : 0;
+      const active = i === bulkPosEntrySelected ? " is-active" : "";
+      return `<div class="bulk-pos-slot-row${active}" data-bulk-slot-row="${i}">
+        <span class="bulk-pos-slot-row__idx">${i + 1}</span>
+        <select class="mw-select" data-bulk-slot-tag="${i}" aria-label="Position for slot ${i + 1}">${bulkPosTagOptionsHtml(slot.tag)}</select>
+        <select class="mw-select" data-bulk-slot-player="${i}" aria-label="Player for slot ${i + 1}">${bulkPosPlayerOptionsHtml(teamId, slot.playerId, i)}</select>
+        <span class="bulk-pos-slot-row__count">${player ? `${esc(slot.tag)} ${current} → ${Math.min(999, current + 1)}` : "No player"}</span>
+      </div>`;
+    })
+    .join("");
+  return `<section class="bulk-pos-panel" id="bulkPosPanel">
+    <div class="bulk-pos-panel__head">
+      <div>
+        <h3 class="bulk-pos-panel__title">Bulk Position Entry</h3>
+        <p class="admin-muted mb-0">Pick a formation, assign 11 squad players, then save +1 to each assigned position count. Existing counts are kept and increased.</p>
+      </div>
+      <button type="button" class="mw-btn-ghost players-auto-btn" id="btnBulkPosClose">Close</button>
+    </div>
+    <div class="bulk-pos-panel__controls">
+      <div class="mw-field mb-0">
+        <label for="bulkPosFormation">Formation</label>
+        <select id="bulkPosFormation" class="mw-select">${FORMATION_PRESETS.map(
+          (f) => `<option value="${esc(f)}"${f === bulkPosEntryFormation ? " selected" : ""}>${esc(f)}</option>`,
+        ).join("")}</select>
+      </div>
+    </div>
+    <div class="bulk-pos-layout">
+      ${bulkPosPitchHtml(teamId)}
+      <div class="bulk-pos-editor">
+        <p class="bulk-pos-editor__label">Selected slot ${bulkPosEntrySelected + 1}</p>
+        <div class="bulk-pos-editor__fields">
+          <div class="mw-field mb-0">
+            <label for="bulkPosSelectedTag">Position</label>
+            <select id="bulkPosSelectedTag" class="mw-select">${bulkPosTagOptionsHtml(selected.tag)}</select>
+          </div>
+          <div class="mw-field mb-0">
+            <label for="bulkPosSelectedPlayer">Player</label>
+            <select id="bulkPosSelectedPlayer" class="mw-select">${bulkPosPlayerOptionsHtml(teamId, selected.playerId, bulkPosEntrySelected)}</select>
+          </div>
+        </div>
+        <p class="bulk-pos-editor__counts">${
+          selectedPlayer
+            ? `Existing ${esc(selected.tag)} count: <strong>${selectedCurrent}</strong> · Proposed: <strong>${Math.min(999, selectedCurrent + 1)}</strong> (+1)`
+            : "Choose a player to see the current count and proposed +1."
+        }</p>
+        <div class="bulk-pos-slot-list">${slotRows}</div>
+      </div>
+    </div>
+    <div class="bulk-pos-preview">
+      <h4>Preview</h4>
+      ${preview}
+    </div>
+    <div class="bulk-pos-actions">
+      <button type="button" class="mw-btn-primary" id="btnBulkPosSave"${assigned.length && !bulkPosEntrySaveBusy ? "" : " disabled"}>Save Position Counts</button>
+      <button type="button" class="mw-btn-ghost" id="btnBulkPosUndo"${canUndo && !bulkPosEntrySaveBusy ? "" : " disabled"}>Undo Last Entry</button>
+    </div>
+  </section>`;
+}
+
+function refreshBulkPosPanel() {
+  const teamId = playerTeamFilter;
+  const host = $("#bulkPosPanel");
+  if (!bulkPosEntryOpen || !teamId) return;
+  const html = bulkPositionEntryPanelHtml(teamId);
+  if (host) host.outerHTML = html;
+  bindBulkPosPanelControls();
+}
+
+async function saveBulkPositionCounts() {
+  const teamId = playerTeamFilter;
+  if (!teamId || bulkPosEntrySaveBusy) return;
+  bulkPosEnsureState(teamId);
+  const assigned = bulkPosAssignedEntries(teamId);
+  if (!assigned.length) {
+    toast("Select at least one player");
+    return;
+  }
+  const ids = assigned.map((r) => r.player.id);
+  if (new Set(ids).size !== ids.length) {
+    alert("The same player cannot occupy more than one slot.");
+    return;
+  }
+  const preview = assigned
+    .map((row) => `${stripCaptainSuffix(row.player.name)} · ${row.tag} ${row.current} → ${row.next}`)
+    .join("\n");
+  bulkPosEntrySaveBusy = true;
+  const saveBtn = $("#btnBulkPosSave");
+  if (saveBtn) saveBtn.disabled = true;
+  if (
+    !confirm(
+      `Save position counts for ${assigned.length} player${assigned.length === 1 ? "" : "s"}?\n\nEach assigned position increases by 1. Existing counts are kept.\n\n${preview}`,
+    )
+  ) {
+    bulkPosEntrySaveBusy = false;
+    if (saveBtn) saveBtn.disabled = false;
+    return;
+  }
+  const previous = {};
+  try {
+    for (const row of assigned) {
+      const live = state().players.find((p) => p.id === row.player.id);
+      if (!live) continue;
+      previous[live.id] = bulkPosNormalizeCounts(live.positionCounts);
+      const nextCounts = { ...previous[live.id] };
+      nextCounts[row.tag] = Math.min(999, Number(nextCounts[row.tag] || 0) + 1);
+      FCDataStore.upsertPlayer({ ...live, positionCounts: nextCounts });
+    }
+    syncToAppArrays();
+    const persisted =
+      typeof FCDataStore.flushPersist === "function" ? await FCDataStore.flushPersist() : { ok: true };
+    if (!persisted?.ok) {
+      alert("Position counts changed on this screen, but the browser could not save them. A refresh may lose this entry.");
+    }
+    writeBulkPosUndo({ teamId, previous, savedAt: Date.now() });
+    if (playerFormDraft?.editId && previous[playerFormDraft.editId]) {
+      const live = state().players.find((p) => p.id === playerFormDraft.editId);
+      if (live) playerFormDraft.positionCounts = bulkPosNormalizeCounts(live.positionCounts);
+    }
+    bulkPosEntrySlots = (bulkPosEntrySlots || []).map((slot) => ({ ...slot, playerId: "" }));
+    toast(`Saved +1 position counts for ${assigned.length} player${assigned.length === 1 ? "" : "s"}`);
+    bulkPosEntrySaveBusy = false;
+    renderPanel();
+  } catch (err) {
+    alert("Could not save position counts. Please try again.");
+  } finally {
+    bulkPosEntrySaveBusy = false;
+  }
+}
+
+async function undoBulkPositionCounts() {
+  const undo = readBulkPosUndo();
+  const teamId = playerTeamFilter;
+  if (!undo || undo.teamId !== teamId || bulkPosEntrySaveBusy) return;
+  if (!confirm("Undo the last bulk position count entry for this club?")) return;
+  bulkPosEntrySaveBusy = true;
+  try {
+    for (const [playerId, counts] of Object.entries(undo.previous || {})) {
+      const live = state().players.find((p) => p.id === playerId);
+      if (!live) continue;
+      FCDataStore.upsertPlayer({ ...live, positionCounts: bulkPosNormalizeCounts(counts) });
+    }
+    syncToAppArrays();
+    if (typeof FCDataStore.flushPersist === "function") await FCDataStore.flushPersist();
+    if (playerFormDraft?.editId && undo.previous?.[playerFormDraft.editId]) {
+      playerFormDraft.positionCounts = bulkPosNormalizeCounts(undo.previous[playerFormDraft.editId]);
+    }
+    writeBulkPosUndo(null);
+    toast("Last bulk position entry undone");
+    bulkPosEntrySaveBusy = false;
+    renderPanel();
+  } catch (err) {
+    alert("Could not undo the last position count entry. Please try again.");
+  } finally {
+    bulkPosEntrySaveBusy = false;
+  }
+}
+
+function bindBulkPosPanelControls() {
+  $("#btnBulkPosClose")?.addEventListener("click", () => {
+    bulkPosEntryOpen = false;
+    renderPanel();
+  });
+  $("#bulkPosFormation")?.addEventListener("change", (e) => {
+    bulkPosApplyFormation(e.target.value);
+    refreshBulkPosPanel();
+  });
+  $$("[data-bulk-slot]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      bulkPosEntrySelected = Number(btn.getAttribute("data-bulk-slot")) || 0;
+      refreshBulkPosPanel();
+    });
+  });
+  const applySlotPlayer = (slotIndex, playerId) => {
+    const idx = Number(slotIndex);
+    if (!bulkPosEntrySlots[idx]) return;
+    const nextId = String(playerId || "");
+    if (nextId && bulkPosEntrySlots.some((s, i) => i !== idx && s.playerId === nextId)) {
+      toast("That player is already in another slot");
+      refreshBulkPosPanel();
+      return;
+    }
+    bulkPosEntrySlots[idx].playerId = nextId;
+    bulkPosEntrySelected = idx;
+    refreshBulkPosPanel();
+  };
+  const applySlotTag = (slotIndex, tag) => {
+    const idx = Number(slotIndex);
+    if (!bulkPosEntrySlots[idx]) return;
+    const next = String(tag || "").toUpperCase();
+    if (!PLAYER_POSITION_COUNT_TAGS.includes(next)) return;
+    bulkPosEntrySlots[idx].tag = next;
+    bulkPosEntrySelected = idx;
+    refreshBulkPosPanel();
+  };
+  $$("[data-bulk-slot-player]").forEach((sel) => {
+    sel.addEventListener("change", () => applySlotPlayer(sel.getAttribute("data-bulk-slot-player"), sel.value));
+  });
+  $$("[data-bulk-slot-tag]").forEach((sel) => {
+    sel.addEventListener("change", () => applySlotTag(sel.getAttribute("data-bulk-slot-tag"), sel.value));
+  });
+  $("#bulkPosSelectedPlayer")?.addEventListener("change", (e) => {
+    applySlotPlayer(bulkPosEntrySelected, e.target.value);
+  });
+  $("#bulkPosSelectedTag")?.addEventListener("change", (e) => {
+    applySlotTag(bulkPosEntrySelected, e.target.value);
+  });
+  $("#btnBulkPosSave")?.addEventListener("click", () => {
+    saveBulkPositionCounts();
+  });
+  $("#btnBulkPosUndo")?.addEventListener("click", () => {
+    undoBulkPositionCounts();
+  });
+}
+
+function bindBulkPositionEntry() {
+  $("#btnBulkPositionEntry")?.addEventListener("click", () => {
+    const teamId = playerTeamFilter;
+    if (!teamId) return toast("Choose a team first");
+    bulkPosEntryOpen = true;
+    bulkPosEnsureState(teamId);
+    renderPanel();
+    $("#bulkPosPanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  bindBulkPosPanelControls();
+}
+
 function bindPlayers() {
   if (playersViewMode === "squad") bindPlayerRowDragSort();
   bindClubMatchPosBoard();
+  bindBulkPositionEntry();
 
   document.querySelectorAll("[data-players-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -20851,6 +25671,39 @@ function bindPlayers() {
   });
 
   $("#btnResetClubMatchPositions")?.addEventListener("click", () => resetClubMatchPositions(playerTeamFilter));
+  $("#posFetchMwFrom")?.addEventListener("change", (e) => {
+    const n = Number(e.target.value);
+    if (Number.isInteger(n)) posFetchMwFrom = n;
+  });
+  $("#posFetchMwTo")?.addEventListener("change", (e) => {
+    const n = Number(e.target.value);
+    if (Number.isInteger(n)) posFetchMwTo = n;
+  });
+  $("#btnFetchClubPosMwRange")?.addEventListener("click", () => {
+    fetchClubMatchPositionsMwRange(playerTeamFilter);
+  });
+  $("#btnFetchLeaguePosMwRange")?.addEventListener("click", () => {
+    fetchLeagueMatchPositionsMwRange();
+  });
+  document.querySelectorAll("[data-auto-pos-fetch-mode]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      autoPosFetchMode = sel.value === "recheck" ? "recheck" : "missing";
+      document.querySelectorAll("[data-auto-pos-fetch-mode]").forEach((other) => {
+        if (other !== sel) other.value = autoPosFetchMode;
+      });
+    });
+  });
+  $("#posFetchHighOnly")?.addEventListener("change", (e) => {
+    autoPosHighOnly = Boolean(e.target.checked);
+  });
+  $("#posLeagueFetchFrom")?.addEventListener("change", (e) => {
+    const n = Number(e.target.value);
+    if (Number.isInteger(n)) posFetchMwFrom = n;
+  });
+  $("#posLeagueFetchTo")?.addEventListener("change", (e) => {
+    const n = Number(e.target.value);
+    if (Number.isInteger(n)) posFetchMwTo = n;
+  });
   $("#btnFillBlankPitchLabels")?.addEventListener("click", () => {
     const teamId = playerTeamFilter;
     if (!teamId) return toast("Choose a team first");
@@ -20900,6 +25753,26 @@ function bindPlayers() {
     playerSearchQuery = "";
     clearTmSyncState();
     renderPanel();
+  });
+
+  $("#playerJerseyPick")?.addEventListener("change", (e) => {
+    const id = e.target.value || "";
+    if (!id) {
+      if (matchPosWorkspaceDirty()) {
+        if (!confirm("You have unsaved match-position edits. Continue without saving?")) {
+          syncPlayerJerseyPick();
+          return;
+        }
+      }
+      resetPlayerAdminFormToAdd();
+      return;
+    }
+    const p = state().players.find((x) => x.id === id);
+    if (!p) {
+      syncPlayerJerseyPick();
+      return;
+    }
+    if (!loadPlayerIntoAdminForm(p, { scroll: false })) syncPlayerJerseyPick();
   });
 
   const tmTeam = state().teams.find((t) => t.id === playerTeamFilter);
@@ -20967,7 +25840,9 @@ function bindPlayers() {
   }
 
   restorePlayerFormDraft();
+  bindPlayerPositionCounts();
   bindPlayerLineupSection();
+  syncPlayerJerseyPick();
   const restoredEditId = $("#playerEditId")?.value;
   if (restoredEditId) {
     const restoredPlayer = state().players.find((x) => x.id === restoredEditId);
@@ -20997,7 +25872,7 @@ function bindPlayers() {
   $("#playerRole")?.addEventListener("blur", () => applyPlayingRoleToPosition());
   $("#playerRole")?.addEventListener("input", () => refreshPlayerFormFieldHints());
 
-  $("#btnSavePlayer")?.addEventListener("click", () => {
+  $("#btnSavePlayer")?.addEventListener("click", async () => {
     const teamId = $("#playerTeam").value;
     const parsedNum = parseOptionalJerseyNumber($("#playerNumber")?.value);
     if (!parsedNum.ok) return alert(parsedNum.error);
@@ -21039,6 +25914,7 @@ function bindPlayers() {
       nationality: $("#playerNat").value.trim(),
       sortOrder,
       captain: isCaptain,
+      positionCounts: readPlayerPositionCountsFromDom(),
     };
     if (number != null) playerPayload.number = number;
     else playerPayload.number = null;
@@ -21052,6 +25928,15 @@ function bindPlayers() {
     if (ig) playerPayload.instagramNone = false;
     FCDataStore.upsertPlayer(playerPayload);
     syncToAppArrays();
+    const persisted =
+      typeof FCDataStore.flushPersist === "function" ? await FCDataStore.flushPersist() : { ok: true };
+    if (!persisted?.ok) {
+      alert(
+        "Player changed on this screen, but the browser could not save it. A refresh will lose this edit. Export a backup if you can.",
+      );
+      renderPanel();
+      return;
+    }
     playerFormDraft = null;
     playerLineupSession = null;
     toast("Player saved");
@@ -21062,40 +25947,7 @@ function bindPlayers() {
     btn.addEventListener("click", () => {
       const p = state().players.find((x) => x.id === btn.getAttribute("data-edit-player"));
       if (!p) return;
-      const currentId = $("#playerEditId")?.value || "";
-      if (matchPosWorkspaceDirty() && currentId !== p.id) {
-        if (!confirm("You have unsaved match-position edits. Continue without saving?")) return;
-        playerMatchPosDirty = false;
-        clubMatchPosDirty = false;
-      }
-      if (p.teamId) playerTeamFilter = p.teamId;
-      $("#playerEditId").value = p.id;
-      $("#playerFormTitle").textContent = "Edit player";
-      $("#playerTeam").value = p.teamId;
-      $("#playerNumber").value = hasJerseyNumber(p.number) ? p.number : "";
-      $("#playerName").value = stripCaptainSuffix(p.name);
-      if ($("#playerDisplayLastName")) {
-        $("#playerDisplayLastName").value = p.displayLastName ?? "";
-        $("#playerDisplayLastName").dataset.auto = p.displayLastName ? "0" : "1";
-      }
-      if ($("#playerCaptain")) $("#playerCaptain").checked = rosterPlayerIsCaptain(p);
-      $("#playerPos").value = ["GK", "DF", "MF", "FW"].includes(String(p.pos || "").toUpperCase())
-        ? String(p.pos).toUpperCase()
-        : "";
-      $("#playerPos").dataset.touched = $("#playerPos").value ? "1" : "";
-      $("#playerRole").value = p.role ?? "";
-      $("#playerNat").value = p.nationality ?? "";
-      if ($("#playerClub")) $("#playerClub").value = p.club ?? "";
-      if ($("#playerInstagram")) $("#playerInstagram").value = p.instagram ?? "";
-      const flagEl = $("#playerFlag");
-      if (flagEl) {
-        flagEl.value = p.flag ?? "";
-        flagEl.dataset.auto = p.flag ? "0" : "1";
-      }
-      setupPlayerFlagAuto();
-      refreshPlayerFormFieldHints();
-      openPlayerLineupSection(p);
-      $("#playerFormCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      loadPlayerIntoAdminForm(p, { scroll: true });
     });
   });
 
@@ -21597,17 +26449,88 @@ function bindMatchLogTallyDetails() {
   });
 }
 
+function markMatchLogDirty(on = true) {
+  matchLogDirty = Boolean(on);
+  $("#matchLogUnsaved")?.classList.toggle("admin-hidden", !matchLogDirty);
+  $("#btnSaveMatchLog")?.classList.toggle("is-unsaved", matchLogDirty);
+}
+
 function bindMatchLog() {
   if (activeTab !== "matchlog") return;
 
+  const leaveIfDirty = () => {
+    if (!confirmLeaveMatchLog()) return false;
+    matchLogDirty = false;
+    return true;
+  };
+
   $("#matchLogTeam")?.addEventListener("change", () => {
+    if (!leaveIfDirty()) {
+      const sel = $("#matchLogTeam");
+      if (sel) sel.value = matchLogTeamFilter;
+      return;
+    }
     matchLogTeamFilter = $("#matchLogTeam")?.value ?? "";
     renderPanel();
   });
 
   $("#matchLogWeek")?.addEventListener("change", () => {
+    if (!leaveIfDirty()) {
+      const sel = $("#matchLogWeek");
+      if (sel) sel.value = String(matchLogWeek);
+      return;
+    }
     matchLogWeek = Number($("#matchLogWeek")?.value) || 1;
     renderPanel();
+  });
+
+  $("#matchLogSearch")?.addEventListener("input", (e) => {
+    matchLogSearch = e.target.value ?? "";
+    applyMatchLogRowFilters();
+  });
+  $("#matchLogPosFilter")?.addEventListener("change", (e) => {
+    matchLogPosFilter = e.target.value || "all";
+    applyMatchLogRowFilters();
+  });
+  $("#matchLogPartFilter")?.addEventListener("change", (e) => {
+    matchLogPartFilter = e.target.value || "all";
+    applyMatchLogRowFilters();
+  });
+  $("#btnMatchLogResetFilters")?.addEventListener("click", () => {
+    matchLogSearch = "";
+    matchLogPosFilter = "all";
+    matchLogPartFilter = "all";
+    const search = $("#matchLogSearch");
+    if (search) search.value = "";
+    const pos = $("#matchLogPosFilter");
+    if (pos) pos.value = "all";
+    const part = $("#matchLogPartFilter");
+    if (part) part.value = "all";
+    applyMatchLogRowFilters();
+  });
+
+  const jumpWeek = (week) => {
+    if (!week) return;
+    if (!leaveIfDirty()) return;
+    matchLogWeek = week;
+    renderPanel();
+  };
+  $("#btnMatchLogPrev")?.addEventListener("click", () => {
+    jumpWeek(matchLogFindAdjacentWeek(leagueFilter, matchLogTeamFilter, matchLogWeek, -1));
+  });
+  $("#btnMatchLogNext")?.addEventListener("click", () => {
+    jumpWeek(matchLogFindAdjacentWeek(leagueFilter, matchLogTeamFilter, matchLogWeek, 1));
+  });
+
+  const openMw = () => {
+    const match = findTeamMatchForWeek(leagueFilter, matchLogTeamFilter, matchLogWeek);
+    openMatchLogInMatchweek(match);
+  };
+  $("#btnMatchLogOpenMw")?.addEventListener("click", openMw);
+  $("#btnMatchLogOpenMwEmpty")?.addEventListener("click", openMw);
+  $("#btnMatchLogViewMatch")?.addEventListener("click", () => {
+    const match = findTeamMatchForWeek(leagueFilter, matchLogTeamFilter, matchLogWeek);
+    openMatchLogInMatches(match);
   });
 
   bindMatchLogTallyDrag();
@@ -21626,18 +26549,58 @@ function bindMatchLog() {
       const pos = row.querySelector(".ml-pos");
       if (pos) pos.value = "";
     }
+    row.classList.toggle("is-xi", on);
+    row.setAttribute("data-ml-xi", on ? "1" : "0");
+    const tag = String(row.querySelector(".ml-pos")?.value || "").trim();
+    row.setAttribute("data-ml-needs", on && !tag ? "1" : "0");
+    row.classList.toggle("is-needs-review", on && !tag);
   };
 
   body?.addEventListener("change", (e) => {
     const t = e.target;
-    if (!(t instanceof HTMLElement) || !t.classList.contains("ml-inxi")) return;
-    const row = t.closest(".matchlog-row");
-    if (!row) return;
-    setMatchLogRowXi(row, t.checked);
+    if (!(t instanceof HTMLElement)) return;
+    if (t.classList.contains("ml-inxi")) {
+      const row = t.closest(".matchlog-row");
+      if (!row) return;
+      setMatchLogRowXi(row, t.checked);
+      markMatchLogDirty(true);
+      applyMatchLogRowFilters();
+      return;
+    }
+    if (t.classList.contains("ml-yc") || t.classList.contains("ml-rc") || t.classList.contains("ml-mins") || t.classList.contains("ml-pos")) {
+      const row = t.closest(".matchlog-row");
+      if (row && t.classList.contains("ml-pos")) {
+        const tag = String(t.value || "").trim().toUpperCase();
+        row.setAttribute("data-ml-pos", tag);
+        const xi = row.querySelector(".ml-inxi")?.checked;
+        row.setAttribute("data-ml-needs", xi && !tag ? "1" : "0");
+        row.classList.toggle("is-needs-review", Boolean(xi && !tag));
+        const hayBase = row.getAttribute("data-ml-search") || "";
+        // keep search attr useful after pos edits
+        const name = row.querySelector(".matchlog-name")?.textContent || "";
+        const num = row.querySelector(".matchlog-num")?.textContent || "";
+        row.setAttribute("data-ml-search", `${num} ${name} ${tag}`.toLowerCase());
+        void hayBase;
+      }
+      markMatchLogDirty(true);
+      applyMatchLogRowFilters();
+    }
+  });
+  body?.addEventListener("input", (e) => {
+    const t = e.target;
+    if (!(t instanceof HTMLElement)) return;
+    if (t.classList.contains("ml-pos") || t.classList.contains("ml-mins")) markMatchLogDirty(true);
+  });
+  body?.addEventListener("click", (e) => {
+    const btn = e.target?.closest?.("[data-ml-open-player]");
+    if (!btn || !body.contains(btn)) return;
+    openMatchLogPlayerProfile(btn.getAttribute("data-ml-open-player") || "");
   });
 
   $("#btnMatchLogClearXi")?.addEventListener("click", () => {
     body?.querySelectorAll(".matchlog-row").forEach((row) => setMatchLogRowXi(row, false));
+    markMatchLogDirty(true);
+    applyMatchLogRowFilters();
     toast("Cleared XI ticks");
   });
 
@@ -21651,8 +26614,13 @@ function bindMatchLog() {
       const tag = String(p?.role || p?.pos || "").trim().toUpperCase();
       if (!tag) continue;
       pos.value = tag;
+      row.setAttribute("data-ml-pos", tag);
+      row.setAttribute("data-ml-needs", "0");
+      row.classList.remove("is-needs-review");
       filled += 1;
     }
+    if (filled) markMatchLogDirty(true);
+    applyMatchLogRowFilters();
     toast(filled ? `Filled ${filled} empty Pos` : "No empty Pos on checked XI");
   });
 
@@ -21669,11 +26637,18 @@ function bindMatchLog() {
     const prevLineup = cloneLineupSlots(match.lineups?.[side] ?? []);
     const next = [];
     const seen = new Set();
+    let preservedManual = 0;
 
-    // Keep previous XI order for still-checked players
+    // Keep previous XI order for still-checked roster players; preserve unmatched (non-roster) slots
     for (const slot of prevLineup) {
       const p = findRosterPlayerForLineupSlot(teamId, slot);
-      if (!p?.id) continue;
+      if (!p?.id) {
+        if (String(slot?.name || "").trim()) {
+          next.push({ ...slot });
+          preservedManual += 1;
+        }
+        continue;
+      }
       const row = body?.querySelector(`.matchlog-row[data-player-id="${CSS.escape(p.id)}"]`);
       if (!row?.querySelector(".ml-inxi")?.checked) continue;
       const tag = row.querySelector(".ml-pos")?.value.trim() || slot.tag || p.role || p.pos || "";
@@ -21723,24 +26698,36 @@ function bindMatchLog() {
       seen.add(pid);
     }
 
+    // Patch only this side's lineup on the live match record — never rewrite
+    // score, goalEvents, formation, or the opposite side from a stale panel snapshot.
+    const live = state().matches.find((m) => m.id === match.id) || match;
     const lineups = {
-      home: match.lineups?.home ?? [],
-      away: match.lineups?.away ?? [],
+      home: cloneLineupSlots(live.lineups?.home ?? []),
+      away: cloneLineupSlots(live.lineups?.away ?? []),
       [side]: next,
     };
-    const saved = { ...match, lineups };
-    FCDataStore.upsertMatch(saved);
+    const saved = { ...live, lineups };
+    const upsertResult = FCDataStore.upsertMatch(saved);
+    if (upsertResult && upsertResult.ok === false) {
+      toast(upsertResult?.error?.message || "Could not save match log");
+      return;
+    }
     const posN = seedMatchPositionsFromSavedLineups(saved);
     syncToAppArrays();
+    matchLogDirty = false;
     const posBit =
       posN > 0
         ? ` · ${posN} position${posN === 1 ? "" : "s"} seeded`
         : posN < 0
           ? ` · ${-posN} stale lineup position${-posN === 1 ? "" : "s"} cleared`
           : "";
-    toast(`Match log saved · MW ${week}${posBit}`);
+    const keepBit = preservedManual ? ` · ${preservedManual} non-roster XI slot${preservedManual === 1 ? "" : "s"} kept` : "";
+    toast(`Match log saved · MW ${week}${posBit}${keepBit}`);
     renderPanel();
   });
+
+  applyMatchLogRowFilters();
+  markMatchLogDirty(false);
 }
 
 function bindScorers() {
@@ -22024,10 +27011,21 @@ function bindTransferDel() {
       const btn = e.target instanceof Element ? e.target.closest(".tr-del") : null;
       if (!btn) return;
       const card = btn.closest(".transfers-card");
-      card?.remove();
+      if (!card) return;
+      const player =
+        transferCardInputValue(card, ".tr-player") ||
+        card.querySelector(".transfers-card__summary-title")?.textContent ||
+        "this entry";
+      const linkedId = card.getAttribute("data-player-id")?.trim() || "";
+      const msg = linkedId
+        ? `Remove transfer listing for ${player}?\n\nThis deletes the list row only.\nIt does NOT reverse the roster move or change the player's current club.`
+        : `Remove transfer listing for ${player}?\n\nListing only — no roster change.`;
+      if (!confirm(msg)) return;
+      card.remove();
       if (list && !list.querySelector(".transfers-card")) {
         list.innerHTML = `<div class="transfers-empty-row" role="status"><span class="transfers-empty-msg">No ${esc(section.title.toLowerCase())} yet — use <strong>${esc(section.btnLabel)}</strong> below.</span></div>`;
       }
+      applyTransferListFilters();
     });
   }
 }
@@ -22523,6 +27521,27 @@ function bindTransfers() {
     });
   }
 
+  const search = $("#transferListSearch");
+  if (search && search.dataset.trSearchBound !== "1") {
+    search.dataset.trSearchBound = "1";
+    search.addEventListener("input", (e) => {
+      transferListSearch = e.target.value ?? "";
+      applyTransferListFilters();
+    });
+  }
+  document.querySelectorAll("[data-tr-cat]").forEach((btn) => {
+    if (btn.dataset.trCatBound === "1") return;
+    btn.dataset.trCatBound = "1";
+    btn.addEventListener("click", () => {
+      transferCategoryView = btn.getAttribute("data-tr-cat") || "all";
+      document.querySelectorAll("[data-tr-cat]").forEach((b) => {
+        b.classList.toggle("is-active", b.getAttribute("data-tr-cat") === transferCategoryView);
+      });
+      applyTransferListFilters();
+    });
+  });
+  applyTransferListFilters();
+
   document.querySelectorAll("[data-sort-transfers]").forEach((btn) => {
     if (btn.dataset.trDateSortBound === "1") return;
     btn.dataset.trDateSortBound = "1";
@@ -22626,6 +27645,13 @@ function bindTransferDbPickers() {
       if (target.classList.contains("tr-db-dest-league")) {
         refreshTransferDbDestTeamSelect(card);
       }
+      if (
+        target.classList.contains("tr-db-player") ||
+        target.classList.contains("tr-db-team") ||
+        target.classList.contains("tr-db-dest-team")
+      ) {
+        refreshTransferDbEffectPreview(card);
+      }
     });
 
     list.addEventListener("click", (e) => {
@@ -22636,6 +27662,36 @@ function bindTransferDbPickers() {
       applyDbLinkedTransferFromCard(card);
     });
   }
+}
+
+function refreshTransferDbEffectPreview(card) {
+  if (!card) return;
+  const mode = card.getAttribute("data-dir") || "in";
+  const panel = card.querySelector(".tr-db-panel");
+  if (!panel) return;
+  let mount = panel.querySelector(".tr-db-effect-preview");
+  if (!mount) {
+    mount = document.createElement("div");
+    mount.className = "tr-db-effect-preview";
+    panel.appendChild(mount);
+  }
+  const playerId = card.querySelector(".tr-db-player")?.value?.trim() || "";
+  const player = playerId ? state().players.find((p) => p.id === playerId) : null;
+  if (!player) {
+    mount.innerHTML = `<p class="admin-muted mb-0">Select a player to preview the roster move.</p>`;
+    return;
+  }
+  const homeTeam = state().teams.find((t) => t.id === transferTeamFilter);
+  let fromName = "";
+  let toName = "";
+  if (mode === "in" || mode === "loanReturn") {
+    fromName = state().teams.find((t) => t.id === card.querySelector(".tr-db-team")?.value)?.name || "—";
+    toName = homeTeam?.name || "—";
+  } else {
+    fromName = homeTeam?.name || "—";
+    toName = state().teams.find((t) => t.id === card.querySelector(".tr-db-dest-team")?.value)?.name || "—";
+  }
+  mount.innerHTML = transferEffectPreviewHtml(mode, player, fromName, toName, { listingOnly: false });
 }
 
 function bindTransferTableHandlers() {
@@ -22863,13 +27919,13 @@ function bindAdminUrlInputTitles() {
 function finishBoot() {
   setSeedLoading(false);
   try {
-    // Drop lineup seeds left after optional XI was empty/cleared, then seed from current XIs.
-    if (typeof FCDataStore.clearOrphanLineupMatchPositions === "function") {
-      FCDataStore.clearOrphanLineupMatchPositions();
-    }
-    if (typeof FCDataStore.seedPlayerMatchPositionsFromLineups === "function") {
-      FCDataStore.seedPlayerMatchPositionsFromLineups();
-    }
+    // Boot must not mutate persisted playerMatchPositions.
+    // clearOrphanLineupMatchPositions() previously ran here and deleted source=lineup
+    // rows whose matchId was absent from state.matches (e.g. historical EPL MW3 ids),
+    // then saved — causing a reproducible 3292→3124 (−168) drop on every Admin reload.
+    // Orphan cleanup belongs on intentional lineup clear/save paths only.
+    // Additive re-seed from current named XIs remains safe (skips existing ids).
+    // SquadCentral 2.0: match-position seeding is removed from boot.
   } catch (err) {
     console.warn("Match position seed skipped", err);
   }
@@ -22877,7 +27933,7 @@ function finishBoot() {
   bindAdminNavScroll();
   bindAdminUrlInputTitles();
   window.addEventListener("beforeunload", (e) => {
-    if (!leagueFormDirty && !matchPosWorkspaceDirty()) return;
+    if (!leagueFormDirty && !matchPosWorkspaceDirty() && !matchLogDirty && !nationalDutyDirty) return;
     e.preventDefault();
     e.returnValue = "";
   });
@@ -22888,9 +27944,19 @@ function finishBoot() {
   } else {
     showLogin(true);
   }
+  if (!window.__FC_ADMIN_DATA_BOUND__) {
+    window.__FC_ADMIN_DATA_BOUND__ = true;
+    document.addEventListener("fc-data-updated", () => {
+      if (!FCDataStore.isAuthed()) return;
+      renderNav();
+      renderPanel();
+    });
+  }
 }
 
 function boot(attempt = 0) {
+  // DOMContentLoaded passes an Event as the first arg; that must not be treated as a retry count.
+  if (typeof attempt !== "number" || !Number.isFinite(attempt)) attempt = 0;
   if (typeof FCDataStore === "undefined") {
     setSeedLoading(true);
     if (attempt < 40) setTimeout(() => boot(attempt + 1), 250);
@@ -22915,7 +27981,7 @@ function boot(attempt = 0) {
 }
 
 if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", boot);
+  document.addEventListener("DOMContentLoaded", () => boot());
 } else {
   boot();
 }

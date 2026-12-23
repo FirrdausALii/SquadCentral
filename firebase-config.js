@@ -3,7 +3,7 @@
  * See FIREBASE.md for Firestore + Auth setup.
  */
 window.FC_FIREBASE_CONFIG = {
-  enabled: true,
+  enabled: false,
   apiKey: "AIzaSyC4eG3z5B5VKXfvVXxvKzu7MSH1bslGvqM",
   authDomain: "squadcentral-12a3d.firebaseapp.com",
   projectId: "squadcentral-12a3d",

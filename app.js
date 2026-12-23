@@ -222,6 +222,228 @@ function parseMatchListDateSortValue(key) {
   return 0;
 }
 
+const FIXTURE_SORT_MONTHS = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+/** Default year probes when match.time lacks an explicit year (no invented kickoffs). */
+function fixtureSortYearHints(match) {
+  const years = [];
+  const push = (y) => {
+    const n = Number(y);
+    if (Number.isInteger(n) && n >= 2000 && n <= 2100 && !years.includes(n)) years.push(n);
+  };
+  const iso = String(match?.dateIso ?? "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) push(iso.slice(0, 4));
+  const time = String(match?.time ?? "");
+  const yearHit = time.match(/\b(20\d{2})\b/);
+  if (yearHit) push(yearHit[1]);
+  for (const y of [2026, 2025, 2027]) push(y);
+  return years;
+}
+
+/**
+ * Parse stored schedule fields for Auto Sort.
+ * Confirmed kickoffs use Asia/Kuala_Lumpur (via SofaScoreSync when available).
+ * Does not invent missing dates or kickoff clocks (unlike display helpers).
+ * Matchweek/round assignment is independent of this conversion.
+ */
+function parseFixtureScheduleParts(match, yearHints) {
+  const out = {
+    hasDate: false,
+    ymd: "",
+    hasClock: false,
+    clockMinutes: null,
+    dateOnlyMs: NaN,
+    sortMs: NaN,
+    kickoffKind: "",
+  };
+  const years = Array.isArray(yearHints) && yearHints.length ? yearHints : fixtureSortYearHints(match);
+
+  const applyYmd = (ymd, kind) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return false;
+    // Noon MYT (UTC+8) anchor — browser-TZ independent for date-only ordering.
+    const ms = Date.parse(`${ymd}T04:00:00.000Z`);
+    if (!Number.isFinite(ms)) return false;
+    out.hasDate = true;
+    out.ymd = ymd;
+    out.dateOnlyMs = ms;
+    if (!Number.isFinite(out.sortMs)) out.sortMs = ms;
+    if (kind && !out.kickoffKind) out.kickoffKind = kind;
+    return true;
+  };
+
+  // Prefer confirmed Sofascore kickoff timestamp (MYT civil date + clock).
+  const startTs = Number(match?.startTimestamp);
+  if (Number.isFinite(startTs) && startTs > 0) {
+    const myt =
+      typeof SofaScoreSync !== "undefined" && SofaScoreSync.formatKickoffMyt
+        ? SofaScoreSync.formatKickoffMyt(startTs)
+        : null;
+    if (myt?.dateIso) {
+      applyYmd(myt.dateIso, "confirmed");
+      const hit = String(myt.clock || "").match(/^(\d{2}):(\d{2})$/);
+      if (hit) {
+        out.hasClock = true;
+        out.clockMinutes = Number(hit[1]) * 60 + Number(hit[2]);
+      }
+      const ms =
+        typeof SofaScoreSync !== "undefined" && SofaScoreSync.normalizeUnixMs
+          ? SofaScoreSync.normalizeUnixMs(startTs)
+          : startTs > 1e12
+            ? startTs
+            : startTs * 1000;
+      if (Number.isFinite(ms)) out.sortMs = ms;
+    } else {
+      const ms = startTs > 1e12 ? startTs : startTs * 1000;
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) {
+        // Fallback without SofaScoreSync: still use Intl MYT when available.
+        try {
+          const fmt = new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Asia/Kuala_Lumpur",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          });
+          const parts = fmt.formatToParts(d);
+          const get = (t) => parts.find((p) => p.type === t)?.value || "";
+          const ymd = `${get("year")}-${get("month")}-${get("day")}`;
+          applyYmd(ymd, "confirmed");
+          out.hasClock = true;
+          out.clockMinutes = Number(get("hour")) * 60 + Number(get("minute"));
+          out.sortMs = ms;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  const dateIso = String(match?.dateIso ?? "").trim();
+  if (!out.hasDate && dateIso) applyYmd(dateIso.slice(0, 10), "date-only");
+
+  let clock =
+    typeof normalizeKickoffClock === "function"
+      ? normalizeKickoffClock(match?.kickoff) || normalizeKickoffClock(match?.ko)
+      : "";
+
+  const rawTime = String(match?.time ?? "").trim();
+  if (rawTime && rawTime !== "—") {
+    if (!out.hasDate && /^\d{4}-\d{2}-\d{2}/.test(rawTime)) {
+      applyYmd(rawTime.slice(0, 10), "date-only");
+    }
+    if (!clock && typeof normalizeKickoffClock === "function") {
+      clock = normalizeKickoffClock(rawTime);
+    }
+    if (!out.hasDate) {
+      const dmy = rawTime.match(/\b(\d{1,2})\s+([A-Za-z]+)\.?(?:\s+(\d{4}))?\b/);
+      const mdy = rawTime.match(/\b([A-Za-z]+)\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b/);
+      let day = 0;
+      let mon = 0;
+      let explicitYear = 0;
+      if (dmy && FIXTURE_SORT_MONTHS[String(dmy[2]).toLowerCase()]) {
+        day = Number(dmy[1]);
+        mon = FIXTURE_SORT_MONTHS[String(dmy[2]).toLowerCase()];
+        explicitYear = Number(dmy[3]) || 0;
+      } else if (mdy && FIXTURE_SORT_MONTHS[String(mdy[1]).toLowerCase()]) {
+        mon = FIXTURE_SORT_MONTHS[String(mdy[1]).toLowerCase()];
+        day = Number(mdy[2]);
+        explicitYear = Number(mdy[3]) || 0;
+      }
+      if (day >= 1 && day <= 31 && mon >= 1 && mon <= 12) {
+        const tryYears = explicitYear ? [explicitYear] : years;
+        for (const year of tryYears) {
+          const ymd = `${year}-${String(mon).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+          if (applyYmd(ymd, "date-only")) break;
+        }
+      }
+    }
+  }
+
+  if (clock && !out.hasClock) {
+    const hit = String(clock).match(/^(\d{2}):(\d{2})$/);
+    if (hit) {
+      out.hasClock = true;
+      out.clockMinutes = Number(hit[1]) * 60 + Number(hit[2]);
+    }
+  }
+
+  return out;
+}
+
+function compareFixturesChronologicalStable(a, b, indexA, indexB) {
+  const ao = Number(a?.sortOrder);
+  const bo = Number(b?.sortOrder);
+  if (Number.isFinite(ao) && Number.isFinite(bo) && ao !== bo) return ao - bo;
+  if (Number.isFinite(indexA) && Number.isFinite(indexB) && indexA !== indexB) return indexA - indexB;
+  return String(a?.id ?? "").localeCompare(String(b?.id ?? ""));
+}
+
+/**
+ * Deterministic chronological compare for Auto Sort (status ignored).
+ * Dated fixtures first; same date → timed before untimed; undated last.
+ */
+function compareFixturesChronological(a, b, { indexA = 0, indexB = 0 } = {}) {
+  const pa = parseFixtureScheduleParts(a);
+  const pb = parseFixtureScheduleParts(b);
+  if (pa.hasDate !== pb.hasDate) return pa.hasDate ? -1 : 1;
+  if (!pa.hasDate && !pb.hasDate) return compareFixturesChronologicalStable(a, b, indexA, indexB);
+  // Prefer absolute kickoff instant when both confirmed.
+  if (Number.isFinite(pa.sortMs) && Number.isFinite(pb.sortMs) && pa.sortMs !== pb.sortMs) {
+    return pa.sortMs - pb.sortMs;
+  }
+  if (pa.dateOnlyMs !== pb.dateOnlyMs) return pa.dateOnlyMs - pb.dateOnlyMs;
+  if (pa.hasClock !== pb.hasClock) return pa.hasClock ? -1 : 1;
+  if (pa.hasClock && pb.hasClock && pa.clockMinutes !== pb.clockMinutes) {
+    return pa.clockMinutes - pb.clockMinutes;
+  }
+  return compareFixturesChronologicalStable(a, b, indexA, indexB);
+}
+
+/** Stable chronological sort; returns a new array. Does not mutate inputs. */
+function sortFixturesChronologically(matches) {
+  return (matches ?? [])
+    .map((m, i) => ({ m, i }))
+    .sort((x, y) => compareFixturesChronological(x.m, y.m, { indexA: x.i, indexB: y.i }))
+    .map((x) => x.m);
+}
+
+function namedLineupSlots(slots) {
+  return (slots ?? []).filter((slot) => slot && String(slot.name ?? "").trim());
+}
+
+function matchSideHasNamedLineup(match, side) {
+  const slots = side === "away" ? match?.lineups?.away : match?.lineups?.home;
+  return namedLineupSlots(slots).length > 0;
+}
+
 function groupMatchesByListDate(matches, showAll) {
   const groups = new Map();
   for (const m of matches) {
@@ -4844,10 +5066,12 @@ if (typeof FCDataStore !== "undefined") {
   syncLeagueConfigFromStore();
 
   if (FC_IS_ADMIN_PAGE) {
-    markSeedReady();
-    FCDataStore.bootstrapSeed(FC_SEED, FC_ARRAYS, { preferPublishedCatalog: false }).catch((err) => {
-      console.warn("data.json refresh failed:", err);
-    });
+    FCDataStore.bootstrapSeed(FC_SEED, FC_ARRAYS, { preferPublishedCatalog: false })
+      .then(markSeedReady)
+      .catch((err) => {
+        console.warn("data.json refresh failed:", err);
+        markSeedReady();
+      });
   } else {
     FCDataStore.bootstrapSeed(FC_SEED, FC_ARRAYS, { preferPublishedCatalog: true })
       .then(markSeedReady)
@@ -5095,13 +5319,13 @@ function setupSidebarNav() {
   const pageWrapper = $(".page-wrapper");
   const tabIndicator = $("#sectionTabIndicator");
   const tabbarInner = $(".home-tabbar__inner");
-  const contextualSections = new Set(["squads", "match-center", "transfers"]);
+  const contextualSections = new Set(["squads", "transfers"]);
   let sidebarDismissed = false;
   $("#sidebarClose")?.addEventListener("click", () => {
     sidebarDismissed = true;
     if (sidebar) sidebar.hidden = true;
   });
-  const sectionIds = ["main", "squads", "match-center", "transfers"];
+  const sectionIds = ["main", "squads", "transfers"];
   const sections = sectionIds.map((id) => document.getElementById(id)).filter(Boolean);
 
   const moveTabIndicator = () => {
@@ -5743,6 +5967,29 @@ function isPlayedMatchPositionRow(row, playerId) {
   return Boolean(String(row.position ?? "").trim());
 }
 
+/**
+ * FT / AET / PEN only — lineup-derived appearances (not AWD / NS / LIVE / POSTP).
+ * Delegates to FCDataStore when available.
+ */
+function isFixtureEligibleForLineupAppearances(match) {
+  if (typeof FCDataStore?.isFixtureEligibleForLineupAppearances === "function") {
+    return FCDataStore.isFixtureEligibleForLineupAppearances(match);
+  }
+  const raw =
+    typeof effectiveMatchStatus === "function"
+      ? effectiveMatchStatus(match)
+      : String(match?.status ?? "NS").trim().toUpperCase();
+  const s = raw === "HT" ? "LIVE" : raw === "POSTPONED" ? "POSTP" : raw;
+  return s === "FT" || s === "AET" || s === "PEN";
+}
+
+/** Played row usable for appearance / position frequency (lineup rows need eligible fixture). */
+function isEligiblePlayedPositionRow(row, playerId, match) {
+  if (!isPlayedMatchPositionRow(row, playerId)) return false;
+  if (row?.source === "lineup") return isFixtureEligibleForLineupAppearances(match);
+  return true;
+}
+
 /** Any tracking row exists (played, dnp, or unknown). */
 function playerHasAnyMatchPositionRecords(p) {
   const id = p?.id;
@@ -5750,11 +5997,14 @@ function playerHasAnyMatchPositionRecords(p) {
   return playerMatchPositionRowsForPlayer(id).length > 0;
 }
 
-/** At least one valid played appearance with a position tag. */
+/** At least one valid played appearance with a position tag (lineup rows need eligible fixtures). */
 function playerHasPlayedPositionRecords(p) {
   const id = p?.id;
   if (!id) return false;
-  return playerMatchPositionRowsForPlayer(id).some((row) => isPlayedMatchPositionRow(row, id));
+  return playerMatchPositionRowsForPlayer(id).some((row) => {
+    const match = (MATCHES ?? []).find((m) => m.id === row.matchId);
+    return isEligiblePlayedPositionRow(row, id, match);
+  });
 }
 
 /**
@@ -5771,9 +6021,9 @@ function playerRecordedPositionStarts(p, leagueId, opts = {}) {
   const starts = [];
   const seenMatches = new Set();
   for (const row of playerMatchPositionRowsForPlayer(p?.id, clubId ? { teamId: clubId } : {})) {
-    if (!isPlayedMatchPositionRow(row, p?.id)) continue;
     if (seenMatches.has(row.matchId)) continue;
     const match = (MATCHES ?? []).find((m) => m.id === row.matchId);
+    if (!isEligiblePlayedPositionRow(row, p?.id, match)) continue;
     if (!match || (leagueId && match.leagueId !== leagueId)) continue;
     seenMatches.add(row.matchId);
     const tag = String(row.position ?? "").trim().toUpperCase();
@@ -5797,8 +6047,8 @@ function playerPositionHistoryByClub(p, leagueId) {
   const byClub = new Map();
   const seen = new Set();
   for (const row of playerMatchPositionRowsForPlayer(p?.id)) {
-    if (!isPlayedMatchPositionRow(row, p?.id)) continue;
     const match = (MATCHES ?? []).find((m) => m.id === row.matchId);
+    if (!isEligiblePlayedPositionRow(row, p?.id, match)) continue;
     if (!match || (leagueId && match.leagueId !== leagueId)) continue;
     const key = `${row.playerId}__${row.matchId}`;
     if (seen.has(key)) continue;
@@ -5835,15 +6085,18 @@ function playerPositionHistoryByClub(p, leagueId) {
 function playerRecordedApps(p, leagueId) {
   if (!playerHasPlayedPositionRecords(p)) return null;
   const published = publishedMatchweekForLeague(leagueId);
-  const decided = new Set(["FT", "AET", "PEN", "AWD", "LIVE"]);
+  const decidedManual = new Set(["FT", "AET", "PEN", "AWD", "LIVE"]);
   const seenMatches = new Set();
   let n = 0;
   for (const row of playerMatchPositionRowsForPlayer(p.id)) {
-    if (!isPlayedMatchPositionRow(row, p.id)) continue;
     if (seenMatches.has(row.matchId)) continue;
     const match = (MATCHES ?? []).find((m) => m.id === row.matchId);
+    if (!isEligiblePlayedPositionRow(row, p.id, match)) continue;
     if (!match || (leagueId && match.leagueId !== leagueId)) continue;
-    if (!decided.has(effectiveMatchStatus(match))) continue;
+    if (row.source !== "lineup") {
+      const st = typeof effectiveMatchStatus === "function" ? effectiveMatchStatus(match) : match.status;
+      if (!decidedManual.has(st)) continue;
+    }
     const week = parseMatchweekNumber(match.matchday);
     if (published > 0 && week > 0 && week > published) continue;
     seenMatches.add(row.matchId);
@@ -5866,6 +6119,7 @@ function buildLineupStartsMap(leagueId) {
   const starts = new Map();
   for (const m of MATCHES) {
     if (leagueId && m.leagueId !== leagueId) continue;
+    if (!isFixtureEligibleForLineupAppearances(m)) continue;
     const sides = [
       [m.homeTeamId, m.lineups?.home],
       [m.awayTeamId, m.lineups?.away],
@@ -5875,6 +6129,7 @@ function buildLineupStartsMap(leagueId) {
       const lookup = byTeam.get(teamId);
       if (!lookup) continue;
       for (const slot of xi) {
+        if (!String(slot?.name ?? "").trim()) continue;
         const key = `${slot.number}|${normLineupName(slot.name)}`;
         const pid = lookup.get(key);
         if (pid) starts.set(pid, (starts.get(pid) ?? 0) + 1);
@@ -5914,7 +6169,8 @@ function playerLineupPositionStarts(p, leagueId) {
       (m) =>
         m.leagueId === leagueId &&
         (m.homeTeamId === p.teamId || m.awayTeamId === p.teamId) &&
-        (m.matchday === mwLabel || parseMatchweekNumber(m.matchday) === week),
+        (m.matchday === mwLabel || parseMatchweekNumber(m.matchday) === week) &&
+        isFixtureEligibleForLineupAppearances(m),
     );
     let tag = "";
     for (const m of matches) {
@@ -5924,7 +6180,7 @@ function playerLineupPositionStarts(p, leagueId) {
         side.find((s) => `${s.number}|${normLineupName(s.name)}` === playerKey) ||
         side.find((s) => transferPlayerNameKey(s.name) === playerNameKey) ||
         null;
-      if (slot) {
+      if (slot && String(slot.name ?? "").trim()) {
         tag = String(slot.tag ?? "").trim().toUpperCase();
         break;
       }
@@ -6019,29 +6275,15 @@ function lineupTagPitchSpot(tag) {
  * Others = remaining season tags, most-played first.
  * Equal counts: the more recent start wins.
  */
-function playerPrimarySecondaryPositions(p, leagueId) {
-  const starts = playerLineupPositionStarts(p, leagueId);
-  const tallies = playerPositionTallies(p, leagueId);
-  const recent = playerRecentLineupPositions(p, leagueId, { count: 5 });
-  if (!tallies.length && !recent.length) {
-    const role = String(p?.role ?? "").trim().toUpperCase();
-    if (!role) return null;
-    return { primaryTag: role, otherTags: [], allTags: [role], recent: [], tallies: [] };
+function playerPrimarySecondaryPositions(p) {
+  const role = String(p?.role ?? p?.pos ?? "").trim().toUpperCase();
+  if (!role) return null;
+  const secondary = [];
+  for (const item of p?.secondaryRoles || p?.secondaryPositions || []) {
+    const tag = String(item ?? "").trim().toUpperCase();
+    if (tag && tag !== role && !secondary.includes(tag)) secondary.push(tag);
   }
-  const lastWeekByTag = new Map();
-  for (const { week, tag } of starts) lastWeekByTag.set(tag, week);
-  const ranked = [...tallies].sort((a, b) => {
-    if (b.count !== a.count) return b.count - a.count;
-    return (lastWeekByTag.get(b.tag) || 0) - (lastWeekByTag.get(a.tag) || 0);
-  });
-  const lastTag = recent.length
-    ? String(recent[recent.length - 1].tag ?? "").trim().toUpperCase()
-    : "";
-  const primaryTag = ranked[0]?.tag || lastTag || "";
-  if (!primaryTag) return null;
-  const others = ranked.filter((t) => t.tag !== primaryTag).map((t) => t.tag);
-  const allTags = [primaryTag, ...others];
-  return { primaryTag, otherTags: others, allTags, recent, tallies: ranked };
+  return { primaryTag: role, otherTags: secondary, allTags: [role, ...secondary], recent: [], tallies: [] };
 }
 
 function renderPlayerPositionPitch(tags, primaryTag) {
@@ -6064,7 +6306,32 @@ function renderPlayerPositionPitch(tags, primaryTag) {
   </div>`;
 }
 
+function renderPlayerManualPositionCounts(p) {
+  const counts =
+    typeof SquadDepth !== "undefined" && typeof SquadDepth.normalizePositionCounts === "function"
+      ? SquadDepth.normalizePositionCounts(p?.positionCounts)
+      : p?.positionCounts || {};
+  const entries = Object.entries(counts)
+    .filter(([, n]) => Number(n) > 0)
+    .sort((a, b) => Number(b[1]) - Number(a[1]) || String(a[0]).localeCompare(String(b[0])));
+  if (!entries.length) return "";
+  return `<div class="squad-profile-pos-counts">
+    <p class="squad-profile-pos-trail__label">Position counts</p>
+    <div class="squad-profile-stats squad-profile-stats--counts" aria-label="Manual position counts">
+      ${entries
+        .map(
+          ([tag, n]) => `<div class="squad-profile-stat-chip squad-profile-pos-chip">
+            <span class="squad-profile-stat-chip__val">${escapeHtml(String(n))}</span>
+            <span class="squad-profile-stat-chip__label">${escapeHtml(tag)}</span>
+          </div>`,
+        )
+        .join("")}
+    </div>
+  </div>`;
+}
+
 function renderPlayerPositionLog(p, leagueId) {
+  return renderPlayerManualPositionCounts(p);
   const breakdown = playerPrimarySecondaryPositions(p, leagueId);
   if (!breakdown) return "";
   const { primaryTag, otherTags, allTags, recent } = breakdown;
@@ -6201,14 +6468,8 @@ function findPlayerTransfers(p, leagueId, teamId) {
   return hits;
 }
 
-function renderPlayerStatsRow(stats) {
-  const cell = (val, label) =>
-    `<div class="squad-profile-stat-chip"><span class="squad-profile-stat-chip__val">${escapeHtml(String(val))}</span><span class="squad-profile-stat-chip__label">${escapeHtml(label)}</span></div>`;
-  return `<div class="squad-profile-stats" aria-label="This season">
-    ${cell(stats.apps, "Apps")}
-    ${cell(stats.goals, "Goals")}
-    ${cell(stats.assists, "Assists")}
-  </div>`;
+function renderPlayerStatsRow() {
+  return "";
 }
 
 function renderPlayerTransferCard(t, { compact = true } = {}) {
@@ -6304,8 +6565,6 @@ function openPlayerFullProfile(p, startsMap = new Map(), leagueId) {
           <p class="squad-profile-club mb-0">${escapeHtml(team?.name ?? "—")} · ${escapeHtml(role)}</p>
         </div>
       </div>
-      <p class="player-full__season">This season</p>
-      ${renderPlayerStatsRow(stats)}
       ${renderPlayerPositionLog(p, lid)}
       ${detailCards.length ? `<div class="squad-profile-grid">${detailCards.join("")}</div>` : ""}
       ${
@@ -7022,6 +7281,32 @@ function inferKickoffClock(m) {
  * Pass omitDate when the page already shows the match date (match-center header).
  */
 function matchKickoffDisplay(m, { omitDate = false } = {}) {
+  // Confirmed Sofascore kickoff → MYT clock + date (browser-TZ independent).
+  const startTs = Number(m?.startTimestamp);
+  if (Number.isFinite(startTs) && startTs > 0) {
+    const myt =
+      typeof SofaScoreSync !== "undefined" && SofaScoreSync.formatKickoffMyt
+        ? SofaScoreSync.formatKickoffMyt(startTs)
+        : null;
+    if (myt?.clock) {
+      const dateLine = omitDate
+        ? ""
+        : matchCompactDateLabel(`${myt.weekday} ${myt.day} ${myt.monthName}`) ||
+          `${myt.day} ${String(myt.monthName).slice(0, 3)}`;
+      const tz = "MYT";
+      const metaParts = [dateLine, tz].filter(Boolean);
+      return {
+        primary: myt.clock,
+        meta: metaParts.join(" · "),
+        secondary: "",
+        kind: "clock",
+        clock: myt.clock,
+        dateLine,
+        tz,
+        kickoffKind: "confirmed",
+      };
+    }
+  }
   const datetime = String(m?.time ?? "").trim();
   const clock =
     normalizeKickoffClock(m?.kickoff) ||
@@ -7041,6 +7326,7 @@ function matchKickoffDisplay(m, { omitDate = false } = {}) {
       clock,
       dateLine,
       tz,
+      kickoffKind: normalizeKickoffClock(m?.kickoff) || normalizeKickoffClock(m?.ko) ? "confirmed" : "inferred",
     };
   }
   if (dateLine) {
@@ -7052,12 +7338,13 @@ function matchKickoffDisplay(m, { omitDate = false } = {}) {
       clock: "",
       dateLine,
       tz,
+      kickoffKind: "date-only",
     };
   }
   if (omitDate && tz) {
-    return { primary: "TBD", meta: tz, secondary: "", kind: "tbd", clock: "", dateLine: "", tz };
+    return { primary: "TBD", meta: tz, secondary: "", kind: "tbd", clock: "", dateLine: "", tz, kickoffKind: "none" };
   }
-  return { primary: "TBD", meta: "", secondary: "", kind: "tbd", clock: "", dateLine: "", tz: "" };
+  return { primary: "TBD", meta: "", secondary: "", kind: "tbd", clock: "", dateLine: "", tz: "", kickoffKind: "none" };
 }
 
 function matchKickoffBlockHtml(m, { ariaPrefix = "Kickoff", omitDate = false } = {}) {
@@ -7462,22 +7749,9 @@ function heroMatchCardHtml(m, options = {}) {
   });
 }
 
-function openHeroMatch(leagueId, matchId) {
-  const openRow = () => {
-    const row = $(`[data-match="${CSS.escape(matchId)}"]`, $("#matchList"));
-    if (!row) return;
-    row.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    row.click();
-  };
-  $("#match-center")?.scrollIntoView({ behavior: "smooth", block: "start" });
-  const leagueSel = $("#leagueSelect");
-  if (leagueSel && leagueSel.value !== leagueId) {
-    setActiveLeague(leagueId);
-    requestAnimationFrame(() => requestAnimationFrame(openRow));
-  } else {
-    renderMatchCenter(leagueId);
-    openRow();
-  }
+function openHeroMatch(leagueId) {
+  if (leagueId) setActiveLeague(leagueId);
+  $("#transfers")?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function bindHeroMatchCards(root, leagueId) {
@@ -7741,26 +8015,24 @@ function heroLeagueMeta(leagueId) {
   };
 }
 
+function v2LeagueTransferRows(leagueId) {
+  const lists = transfersForLeague(leagueId);
+  const rows = [];
+  for (const key of ["in", "out", "promoted", "loanReturn", "loanRecall"]) {
+    for (const row of lists[key] || []) rows.push({ ...row, list: key });
+  }
+  return rows;
+}
+
 function renderHeroLeagueMeta(leagueId) {
   const league = LEAGUES.find((l) => l.id === leagueId);
-  const meta = heroLeagueMeta(leagueId);
-  const mw = publishedMatchweekForLeague(leagueId);
   const nameEl = $("#heroLeagueName");
   const featuredEl = $("#heroFeaturedLeague");
   const mwEl = $("#heroMwMeta");
-  const rangeEl = $("#heroMwRange");
   const leagueName = league?.name ?? leagueId;
   if (nameEl) nameEl.textContent = leagueName;
   if (featuredEl) featuredEl.textContent = leagueName;
-  const mwLabel =
-    Number(meta.matchweek) === mw
-      ? meta.matchweekTitle || `Matchweek ${mw}`
-      : `Matchweek ${mw}`;
-  if (mwEl) mwEl.textContent = mwLabel;
-  if (rangeEl) {
-    rangeEl.textContent =
-      Number(meta.matchweek) === mw ? meta.dateRange ?? "—" : "—";
-  }
+  if (mwEl) mwEl.textContent = "Recent transfers";
 }
 
 let heroStandingsExpanded = false;
@@ -8196,33 +8468,23 @@ function renderHeroStripToggle(leagueId, state, buckets) {
 function renderHeroSpotlight(leagueId) {
   const track = $("#heroSpotlight");
   if (!track) return;
-
-  const meta = heroLeagueMeta(leagueId);
-  const mw = publishedMatchweekForLeague(leagueId);
-  const matches = filterMatchesForLeagueWeek(MATCHES, leagueId, mw);
-  const buckets = categorizeHeroMatches(matches);
-  const available = HERO_STRIP_ORDER.filter((k) => buckets[k].length);
-
-  let state = heroStripState;
-  if (!available.includes(state)) state = available[0] ?? "results";
-  heroStripState = state;
-
-  renderHeroStripToggle(leagueId, state, buckets);
-
-  const list = (buckets[state] ?? []).slice(0, 10);
-  if (!list.length) {
-    track.innerHTML = `<div class="home-spotlight__empty">No matches to show yet.</div>`;
-    const dots = $("#heroSpotlightDots");
-    if (dots) {
-      dots.hidden = true;
-      dots.innerHTML = "";
-    }
+  const rows = v2LeagueTransferRows(leagueId).slice(0, 10);
+  if (!rows.length) {
+    track.innerHTML = `<div class="home-spotlight__empty">No transfer rows recorded for this league.</div>`;
+    track.setAttribute("aria-busy", "false");
     updateHomeSpotlightScroll();
     return;
   }
-
-  track.innerHTML = list.map((m) => heroMatchCardHtml(m)).join("");
-  bindHeroMatchCards(track, leagueId);
+  track.innerHTML = rows
+    .map(
+      (row) => `<article class="home-spotlight__card">
+        <p class="home-spotlight__meta">${escapeHtml(row.list)} · ${escapeHtml(row.date || "Date not recorded")}</p>
+        <strong>${escapeHtml(row.player || "Unknown player")}</strong>
+        <p class="muted mb-0">${escapeHtml(row.club || "—")} → ${escapeHtml(row.otherClub || "—")}${row.fee ? " · " + escapeHtml(row.fee) : ""}</p>
+      </article>`,
+    )
+    .join("");
+  track.setAttribute("aria-busy", "false");
   track.scrollLeft = 0;
   updateHomeSpotlightScroll();
   refreshHomeEntranceAnimations(track);
@@ -8253,13 +8515,7 @@ function renderLeagueTrending(leagueId) {
   el.innerHTML = teams
     .map((t) => {
       const squad = playersForTeam(t.id).length;
-      const standing = featuredTeamStandingRow(leagueId, t.name);
-      const pos = standing ? String(standing[0]) : "";
-      const form = pseudoFormDots(t.id);
-      const formLabel = form.join("-");
-      const secondary = pos
-        ? `<span class="clubstrip-chip__pos">#${escapeHtml(pos)}</span><span class="clubstrip-chip__form" aria-label="Form ${escapeHtml(formLabel)}">${escapeHtml(formLabel)}</span>`
-        : `<span class="clubstrip-chip__meta">${escapeHtml(squad)} players</span><span class="clubstrip-chip__form" aria-label="Form ${escapeHtml(formLabel)}">${escapeHtml(formLabel)}</span>`;
+      const secondary = `<span class="clubstrip-chip__meta">${escapeHtml(squad)} players</span><span class="clubstrip-chip__form">${escapeHtml(t.formation || "—")}</span>`;
       return `
         <button type="button" class="clubstrip-chip" data-club="${escapeHtml(t.id)}" aria-label="Open ${escapeHtml(t.name)} roster">
           ${teamCrestHtml(t, { className: "clubstrip-chip__crest", size: 32 })}
@@ -8373,6 +8629,7 @@ function searchGlobalPlayers(query, limit = 6) {
 }
 
 function searchGlobalMatches(query, limit = 4) {
+  return [];
   const out = [];
   for (const m of MATCHES ?? []) {
     const ht = teamById.get(m.homeTeamId);
@@ -8641,10 +8898,11 @@ function setActiveLeague(leagueId, preferredTeamId) {
   renderLeagueTrending(leagueId);
   updateHeroLeagueContext(leagueId);
   applyLeagueSectionToggles(leagueId);
-  if (leagueFeatureOn(leagueId, "matchCenter")) renderMatchCenter(leagueId);
+  if (false && leagueFeatureOn(leagueId, "matchCenter")) renderMatchCenter(leagueId);
   if (leagueHasTransfers(leagueId)) renderTransfers(leagueId, teamId);
   if (leagueFeatureOn(leagueId, "squads")) renderRoster();
   if (teamId && leagueFeatureOn(leagueId, "spotlight")) setFeaturedTeam(teamId);
+  document.dispatchEvent(new CustomEvent("fc-league-changed", { detail: { leagueId, teamId } }));
 }
 
 /** Show/hide whole public sections per the league's feature flags. */
@@ -8656,7 +8914,6 @@ function setSectionHidden(el, hide) {
 
 function applyLeagueSectionToggles(leagueId) {
   const sections = [
-    { feature: "matchCenter", sel: "#match-center", navHref: "#match-center" },
     { feature: "transfers", sel: "#transfers", navHref: "#transfers" },
     { feature: "squads", sel: "#squads", navHref: "#squads" },
   ];
@@ -8670,8 +8927,9 @@ function applyLeagueSectionToggles(leagueId) {
       }
     }
   }
-  setSectionHidden($("#miniStandings"), !leagueFeatureOn(leagueId, "standings"));
-  setSectionHidden($("#topScorers")?.closest(".col-12"), !leagueFeatureOn(leagueId, "topScorers"));
+  setSectionHidden($("#match-center"), true);
+  setSectionHidden($("#miniStandings"), true);
+  setSectionHidden($("#topScorers")?.closest(".col-12") || $("#topScorers"), true);
   setSectionHidden($(".home-bento__spotlight"), !leagueFeatureOn(leagueId, "spotlight"));
 }
 
@@ -9193,7 +9451,55 @@ function truncateUiLabel(text, max) {
   return `${s.slice(0, Math.max(1, max - 1))}…`;
 }
 
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[data-dyn-src="${src}"]`);
+    if (existing) {
+      if (existing.dataset.loaded === "1") resolve();
+      else {
+        existing.addEventListener("load", () => resolve(), { once: true });
+        existing.addEventListener("error", () => reject(new Error(`Failed to load ${src}`)), { once: true });
+      }
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = src;
+    script.async = true;
+    script.dataset.dynSrc = src;
+    script.onload = () => {
+      script.dataset.loaded = "1";
+      resolve();
+    };
+    script.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.body.appendChild(script);
+  });
+}
+
+let shareModulesReady = null;
+function ensureShareModules() {
+  if (
+    typeof ShareImage !== "undefined" &&
+    typeof ShareImage.presentSharePages === "function" &&
+    typeof ShareImage.exportShareImage === "function"
+  ) {
+    return Promise.resolve();
+  }
+  if (!shareModulesReady) {
+    shareModulesReady = loadScriptOnce("./share-image.js?v=public-perf-2").then(() =>
+      loadScriptOnce("./share-report.js?v=public-perf-2"),
+    );
+  }
+  return shareModulesReady;
+}
+
 async function handleShareLineup() {
+  try {
+    await ensureShareModules();
+  } catch (err) {
+    console.error(err);
+    alert("Share image module did not load. Refresh the page.");
+    return;
+  }
   if (typeof ShareImage === "undefined") {
     alert("Share image module did not load. Refresh the page.");
     return;
@@ -9264,6 +9570,13 @@ function setShareBusy(btn, busy) {
 }
 
 async function handleShareSquad() {
+  try {
+    await ensureShareModules();
+  } catch (err) {
+    console.error(err);
+    alert("Share image module did not load. Refresh the page.");
+    return;
+  }
   if (typeof ShareImage === "undefined" || typeof ShareImage.presentSharePages !== "function") {
     alert("Share image module did not load. Refresh the page.");
     return;
@@ -9371,6 +9684,13 @@ function getMatchCenterShareState() {
 }
 
 async function handleShareGameweek() {
+  try {
+    await ensureShareModules();
+  } catch (err) {
+    console.error(err);
+    alert("Share image module did not load. Refresh the page.");
+    return;
+  }
   if (typeof ShareImage === "undefined") {
     alert("Share image module did not load. Refresh the page.");
     return;
@@ -9423,6 +9743,13 @@ function getTransferShareState() {
 }
 
 async function handleShareTransfers() {
+  try {
+    await ensureShareModules();
+  } catch (err) {
+    console.error(err);
+    alert("Share image module did not load. Refresh the page.");
+    return;
+  }
   if (typeof ShareImage === "undefined" || typeof ShareImage.presentSharePages !== "function") {
     alert("Share image module did not load. Refresh the page.");
     return;
@@ -10154,8 +10481,10 @@ function renderMatchCenter(leagueId) {
     const at = teamById.get(m.awayTeamId);
     const showGoals = leagueFeatureOn(leagueId, "matchGoalEvents");
     const showFormation = leagueFeatureOn(leagueId, "matchFormation");
-    const showLineups = false;
-    const showPitch = false;
+    const homeXi = namedLineupSlots(m?.lineups?.home);
+    const awayXi = namedLineupSlots(m?.lineups?.away);
+    const showLineups = homeXi.length > 0 || awayXi.length > 0;
+    const showPitch = showLineups;
     const showPossession = leagueFeatureOn(leagueId, "matchPossession");
     const goalsHtml = showGoals
       ? renderMatchGoalEventsHtml(ht?.name, at?.name, m.goalEvents, {
@@ -10165,6 +10494,7 @@ function renderMatchCenter(leagueId) {
         })
       : "";
     const renderLineupSide = (title, formation, list, side) => {
+      const named = namedLineupSlots(list);
       const groups = [
         { key: "gk", label: "Goalkeeper" },
         { key: "df", label: "Defenders" },
@@ -10172,8 +10502,7 @@ function renderMatchCenter(leagueId) {
         { key: "fw", label: "Forwards" },
       ];
       const buckets = { gk: [], df: [], mf: [], fw: [] };
-      for (const p of list ?? []) {
-        if (!p) continue;
+      for (const p of named) {
         buckets[lineupListGroup(p.tag)].push(p);
       }
       const sections = groups
@@ -10186,7 +10515,7 @@ function renderMatchCenter(leagueId) {
               const nat = String(p.nationality ?? "").trim();
               const flag = leagueFeatureOn(leagueId, "playerNationality") ? squadFlagHtml(p) : "";
               const numCell = leagueFeatureOn(leagueId, "playerNumber")
-                ? `<span class="lineup-xi-num">${escapeHtml(p.number ?? "—")}</span>`
+                ? `<span class="lineup-xi-num">${escapeHtml(p.number != null && String(p.number).trim() !== "" ? p.number : "—")}</span>`
                 : "";
               return `
                 <div class="lineup-xi-row">
@@ -10211,9 +10540,15 @@ function renderMatchCenter(leagueId) {
 
       const formationTip =
         "Formation represents the selected starting lineup arrangement and may differ from tactical shapes used during the match.";
-      const formationHtml = showFormation && formation
-        ? `<div class="lineup-formation" title="${escapeHtml(formationTip)}">${escapeHtml(formation)}<button type="button" class="lineup-formation-info" aria-label="${escapeHtml(formationTip)}" title="${escapeHtml(formationTip)}">i</button></div>`
-        : "";
+      const formLabel = String(formation ?? "").trim();
+      const formationHtml =
+        showFormation && formLabel && formLabel !== "—"
+          ? `<div class="lineup-formation" title="${escapeHtml(formationTip)}">${escapeHtml(formLabel)}<button type="button" class="lineup-formation-info" aria-label="${escapeHtml(formationTip)}" title="${escapeHtml(formationTip)}">i</button></div>`
+          : "";
+      const partialNote =
+        named.length > 0 && named.length < 11
+          ? `<p class="muted lineup-partial-note">Partial lineup · ${named.length} of 11 named</p>`
+          : "";
       const sideKey = side === "away" ? "away" : "home";
       const active = matchLineupShareSide === sideKey ? " is-active" : "";
       return `
@@ -10222,6 +10557,7 @@ function renderMatchCenter(leagueId) {
             <div class="lineup-team">${escapeHtml(title)}</div>
             ${formationHtml}
           </div>
+          ${partialNote}
           <div class="lineup-list lineup-xi">${sections || "<div class='muted'>Lineup not available.</div>"}</div>
         </section>
       `;
@@ -10231,11 +10567,11 @@ function renderMatchCenter(leagueId) {
       ? `<span class="chip">${escapeHtml(effectiveMatchStatus(m))} • ${escapeHtml(m.time)}</span>`
       : `<span class="chip">${escapeHtml(m.time)}</span>`;
 
-    if (m.lineups && showLineups && matchHasNamedLineup(m)) {
+    if (m.lineups && showLineups) {
       matchLineupSharePayload = buildLineupSharePayload(m, ht, at, leagueId);
-      if (!matchLineupSharePayload.homeRows?.length && matchLineupSharePayload.awayRows?.length) {
+      if (!homeXi.length && awayXi.length) {
         matchLineupShareSide = "away";
-      } else if (matchLineupShareSide === "away" && !matchLineupSharePayload.awayRows?.length) {
+      } else if (matchLineupShareSide === "away" && !awayXi.length) {
         matchLineupShareSide = "home";
       }
 
@@ -10246,25 +10582,45 @@ function renderMatchCenter(leagueId) {
 
       const homeActive = matchLineupShareSide !== "away" ? " is-active" : "";
       const awayActive = matchLineupShareSide === "away" ? " is-active" : "";
-      const listGrid = `
-        <div class="lineups-grid">
-          ${renderLineupSide(ht?.name ?? "Home", m.formation?.[0], m.lineups.home, "home")}
-          ${renderLineupSide(at?.name ?? "Away", m.formation?.[1], m.lineups.away, "away")}
-        </div>
-      `;
+      const singleSide = (homeXi.length > 0) !== (awayXi.length > 0);
+      const gridClass = singleSide ? " lineups-grid--single" : "";
+      const pitchClass = singleSide ? " pitch-grid--single" : "";
+      const homeForm = String(m.formation?.[0] ?? "").trim();
+      const awayForm = String(m.formation?.[1] ?? "").trim();
+      const listParts = [];
+      if (homeXi.length) {
+        listParts.push(renderLineupSide(ht?.name ?? "Home", homeForm, homeXi, "home"));
+      }
+      if (awayXi.length) {
+        listParts.push(renderLineupSide(at?.name ?? "Away", awayForm, awayXi, "away"));
+      }
+      const listGrid = `<div class="lineups-grid${gridClass}">${listParts.join("")}</div>`;
+
+      const pitchParts = [];
+      if (homeXi.length) {
+        pitchParts.push(`<div class="lineup-pitch-panel${homeActive}" data-lineup-side="home">
+                  ${renderPitchSideHtml(ht?.name ?? "Home", homeForm && homeForm !== "—" ? homeForm : "", homeXi, "home", showFormation, m.homeTeamId, false, "viewer")}
+                </div>`);
+      }
+      if (awayXi.length) {
+        pitchParts.push(`<div class="lineup-pitch-panel${awayActive}" data-lineup-side="away">
+                  ${renderPitchSideHtml(at?.name ?? "Away", awayForm && awayForm !== "—" ? awayForm : "", awayXi, "away", showFormation, m.awayTeamId, false, "viewer")}
+                </div>`);
+      }
+
+      const statusUpper = String(effectiveMatchStatus(m) || m.status || "").toUpperCase();
+      const lineupConfirmed = ["FT", "AET", "PEN", "AWD"].includes(statusUpper);
+      const lineupDisclaimer = lineupConfirmed
+        ? ""
+        : `<p class="muted lineup-disclaimer">Saved lineup information — not presented as a confirmed appearance.</p>`;
 
       const lineupBlock = showPitch
         ? `
           <div class="lineup-views-wrap" data-active-side="${matchLineupShareSide === "away" ? "away" : "home"}">
             ${lineupShareToolbarHtml({ showPitchToggle: true })}
             <div class="lineup-view" data-view-panel="pitch">
-              <div class="lineups-wrapper pitch-grid">
-                <div class="lineup-pitch-panel${homeActive}" data-lineup-side="home">
-                  ${renderPitchSideHtml(ht?.name ?? "Home", m.formation?.[0], m.lineups.home, "home", showFormation, m.homeTeamId, false, "viewer")}
-                </div>
-                <div class="lineup-pitch-panel${awayActive}" data-lineup-side="away">
-                  ${renderPitchSideHtml(at?.name ?? "Away", m.formation?.[1], m.lineups.away, "away", showFormation, m.awayTeamId, false, "viewer")}
-                </div>
+              <div class="lineups-wrapper pitch-grid${pitchClass}">
+                ${pitchParts.join("")}
               </div>
             </div>
             <div class="lineup-view is-hidden" data-view-panel="list">
@@ -10287,6 +10643,7 @@ function renderMatchCenter(leagueId) {
             ${renderLineupMatchInfoHtml(m, ht, at, leagueId)}
             ${goalsHtml}
             ${legacyScorers}
+            ${lineupDisclaimer}
           </div>
           ${lineupBlock}
         `,
