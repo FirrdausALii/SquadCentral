@@ -715,6 +715,39 @@ body.fc-app {
     padding: 8px 0;
   }
 
+  .fc-modal--profile {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .squad-profile-hero {
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .player-full {
+    max-width: none;
+  }
+
+  .player-full-card {
+    padding: var(--sp-3);
+  }
+
+  .squad-pos-fotmob {
+    grid-template-columns: 1fr;
+  }
+
+  .squad-pos-map,
+  .player-full .squad-pos-map,
+  .squad-profile--preview .squad-pos-map {
+    width: min(156px, 48vw);
+    margin: 0 auto;
+  }
+
+  .player-career__row {
+    align-items: flex-start;
+  }
+
   .fc-modal--compact .modal-actions #modalPrimary {
     min-height: 44px;
   }

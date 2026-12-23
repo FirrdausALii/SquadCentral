@@ -84,7 +84,7 @@
 
   function stripPlayerProfileMatchUi() {
     $all(".squad-profile-pos-trail, .squad-profile-stats--pos, [data-profile-match], .player-match-pos").forEach((el) => {
-      if (el.closest?.(".squad-profile-pos-counts")) return;
+      if (el.closest?.(".squad-profile-pos-counts, .squad-profile-positions")) return;
       el.remove();
     });
     $all(".squad-profile-stat-chip").forEach((chip) => {

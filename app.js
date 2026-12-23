@@ -5185,6 +5185,7 @@ function openModal({ title, bodyHtml, primaryLabel = "Done", showDismiss = true,
   if (bodyEl) bodyEl.innerHTML = bodyHtml;
   dlg?.classList.toggle("fc-modal--compact", Boolean(compact));
   dlg?.classList.toggle("fc-modal--lineup", variant === "lineup");
+  dlg?.classList.toggle("fc-modal--profile", variant === "profile");
 
   if (dismiss) dismiss.hidden = !showDismiss;
 
@@ -5254,7 +5255,7 @@ function setupModalSheet() {
   });
   dlg.addEventListener("close", () => {
     dlg.style.removeProperty("transform");
-    dlg.classList.remove("fc-modal--dragging", "fc-modal--lineup");
+    dlg.classList.remove("fc-modal--dragging", "fc-modal--lineup", "fc-modal--profile");
     unlockPageScroll();
   });
 
@@ -6270,20 +6271,47 @@ function lineupTagPitchSpot(tag) {
   return spots[t] || [50, 50];
 }
 
-/**
- * Primary = position started most often this season (through trail end).
- * Others = remaining season tags, most-played first.
- * Equal counts: the more recent start wins.
- */
+function playerCareerNameKey(name) {
+  return normalizeClubKey(stripCaptainSuffix(name));
+}
+
+function playerNormalizedPositionCounts(p) {
+  if (typeof SquadDepth !== "undefined" && typeof SquadDepth.normalizePositionCounts === "function") {
+    return SquadDepth.normalizePositionCounts(p?.positionCounts);
+  }
+  const raw = p?.positionCounts;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const next = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const tag = String(key ?? "").trim().toUpperCase();
+    const n = Math.trunc(Number(value));
+    if (!tag || !Number.isFinite(n) || n <= 0) continue;
+    next[tag] = Math.min(999, (next[tag] || 0) + n);
+  }
+  return next;
+}
+
+function playerPrimaryRoleTag(p) {
+  const role = String(p?.role ?? "").trim().toUpperCase();
+  if (role) return role;
+  const pos = String(p?.pos ?? "").trim().toUpperCase();
+  return pos || "";
+}
+
 function playerPrimarySecondaryPositions(p) {
-  const role = String(p?.role ?? p?.pos ?? "").trim().toUpperCase();
+  const role = playerPrimaryRoleTag(p);
   if (!role) return null;
   const secondary = [];
-  for (const item of p?.secondaryRoles || p?.secondaryPositions || []) {
-    const tag = String(item ?? "").trim().toUpperCase();
-    if (tag && tag !== role && !secondary.includes(tag)) secondary.push(tag);
-  }
-  return { primaryTag: role, otherTags: secondary, allTags: [role, ...secondary], recent: [], tallies: [] };
+  const add = (tag) => {
+    const next = String(tag ?? "").trim().toUpperCase();
+    if (next && next !== role && !secondary.includes(next)) secondary.push(next);
+  };
+  for (const item of p?.secondaryRoles || p?.secondaryPositions || []) add(item);
+  const counts = playerNormalizedPositionCounts(p);
+  Object.keys(counts)
+    .sort((a, b) => Number(counts[b]) - Number(counts[a]) || a.localeCompare(b))
+    .forEach(add);
+  return { primaryTag: role, otherTags: secondary, allTags: [role, ...secondary] };
 }
 
 function renderPlayerPositionPitch(tags, primaryTag) {
@@ -6306,36 +6334,45 @@ function renderPlayerPositionPitch(tags, primaryTag) {
   </div>`;
 }
 
-function renderPlayerManualPositionCounts(p) {
-  const counts =
-    typeof SquadDepth !== "undefined" && typeof SquadDepth.normalizePositionCounts === "function"
-      ? SquadDepth.normalizePositionCounts(p?.positionCounts)
-      : p?.positionCounts || {};
+function renderPlayerPositionCountBars(p, { compact = false } = {}) {
+  const counts = playerNormalizedPositionCounts(p);
+  const primaryTag = playerPrimaryRoleTag(p);
   const entries = Object.entries(counts)
     .filter(([, n]) => Number(n) > 0)
     .sort((a, b) => Number(b[1]) - Number(a[1]) || String(a[0]).localeCompare(String(b[0])));
-  if (!entries.length) return "";
-  return `<div class="squad-profile-pos-counts">
-    <p class="squad-profile-pos-trail__label">Position counts</p>
-    <div class="squad-profile-stats squad-profile-stats--counts" aria-label="Manual position counts">
-      ${entries
-        .map(
-          ([tag, n]) => `<div class="squad-profile-stat-chip squad-profile-pos-chip">
-            <span class="squad-profile-stat-chip__val">${escapeHtml(String(n))}</span>
-            <span class="squad-profile-stat-chip__label">${escapeHtml(tag)}</span>
-          </div>`,
-        )
-        .join("")}
+  const total = entries.reduce((sum, [, n]) => sum + Number(n), 0);
+  if (!entries.length) {
+    return `<div class="squad-profile-pos-counts">
+      <p class="squad-profile-pos-trail__label">Position counts</p>
+      <p class="squad-profile-pos-empty">No position counts recorded yet.</p>
+    </div>`;
+  }
+  const max = Math.max(...entries.map(([, n]) => Number(n)), 1);
+  return `<div class="squad-profile-pos-counts${compact ? " squad-profile-pos-counts--compact" : ""}">
+    <div class="squad-profile-pos-counts__head">
+      <p class="squad-profile-pos-trail__label">Position counts</p>
+      <p class="squad-profile-pos-counts__total">${escapeHtml(String(total))} recorded</p>
     </div>
+    <ul class="squad-pos-bars" aria-label="Recorded position counts">
+      ${entries
+        .map(([tag, n]) => {
+          const pct = Math.max(8, Math.round((Number(n) / max) * 100));
+          const isPrimary = tag === primaryTag;
+          return `<li class="squad-pos-bar${isPrimary ? " is-primary" : ""}">
+            <span class="squad-pos-bar__tag">${escapeHtml(tag)}</span>
+            <span class="squad-pos-bar__track" aria-hidden="true"><span class="squad-pos-bar__fill" style="width:${pct}%"></span></span>
+            <span class="squad-pos-bar__n">${escapeHtml(String(n))}</span>
+          </li>`;
+        })
+        .join("")}
+    </ul>
   </div>`;
 }
 
-function renderPlayerPositionLog(p, leagueId) {
-  return renderPlayerManualPositionCounts(p);
-  const breakdown = playerPrimarySecondaryPositions(p, leagueId);
-  if (!breakdown) return "";
-  const { primaryTag, otherTags, allTags, recent } = breakdown;
-
+function renderPlayerPositionLog(p, leagueId, { compact = false } = {}) {
+  const breakdown = playerPrimarySecondaryPositions(p);
+  if (!breakdown) return renderPlayerPositionCountBars(p, { compact });
+  const { primaryTag, otherTags, allTags } = breakdown;
   const othersHtml = otherTags.length
     ? `<div class="squad-pos-fotmob__group">
         <p class="squad-pos-fotmob__role">Others</p>
@@ -6343,60 +6380,226 @@ function renderPlayerPositionLog(p, leagueId) {
           ${otherTags.map((tag) => `<li>${escapeHtml(lineupTagDisplayName(tag))}</li>`).join("")}
         </ul>
       </div>`
-    : "";
+    : `<div class="squad-pos-fotmob__group">
+        <p class="squad-pos-fotmob__role">Others</p>
+        <p class="squad-profile-pos-empty">No other recorded positions.</p>
+      </div>`;
 
-  const fotmobHtml = `<div class="squad-pos-fotmob" aria-label="Primary and other positions">
-    <div class="squad-pos-fotmob__copy">
-      <p class="squad-profile-pos-trail__label">Position</p>
-      <div class="squad-pos-fotmob__group">
-        <p class="squad-pos-fotmob__role squad-pos-fotmob__role--primary">Primary</p>
-        <ul class="squad-pos-fotmob__list">
-          <li>${escapeHtml(lineupTagDisplayName(primaryTag))}</li>
-        </ul>
+  return `<div class="squad-profile-positions${compact ? " squad-profile-positions--compact" : ""}">
+    <div class="squad-pos-fotmob" aria-label="Primary and other positions">
+      <div class="squad-pos-fotmob__copy">
+        <p class="squad-profile-pos-trail__label">Position</p>
+        <div class="squad-pos-fotmob__group">
+          <p class="squad-pos-fotmob__role squad-pos-fotmob__role--primary">Primary</p>
+          <ul class="squad-pos-fotmob__list">
+            <li>${escapeHtml(lineupTagDisplayName(primaryTag))}</li>
+          </ul>
+        </div>
+        ${othersHtml}
       </div>
-      ${othersHtml}
+      ${renderPlayerPositionPitch(allTags, primaryTag)}
     </div>
-    ${renderPlayerPositionPitch(allTags, primaryTag)}
+    ${renderPlayerPositionCountBars(p, { compact })}
   </div>`;
+}
 
-  const recentHtml = recent.length
-    ? `<p class="squad-profile-pos-trail__sub">Last ${recent.length} start${recent.length === 1 ? "" : "s"}</p>
-      <div class="squad-profile-stats squad-profile-stats--pos" aria-label="Recent lineup positions">
-        ${recent
-          .map((entry) => {
-            const label = `GW${entry.week}`;
-            const isPrimary = entry.tag === primaryTag;
-            return `<div class="squad-profile-stat-chip squad-profile-pos-chip${isPrimary ? " is-primary-pos" : ""}" title="${escapeHtml(label)}: ${escapeHtml(entry.tag)}">
-              <span class="squad-profile-stat-chip__val">${escapeHtml(entry.tag)}</span>
-              <span class="squad-profile-stat-chip__label">${escapeHtml(label)}</span>
-            </div>`;
-          })
-          .join("")}
-      </div>`
+function transferMoveKind(row, category) {
+  if (category === "promoted") return "Promoted";
+  if (category === "loanReturn") return "Loan return";
+  if (category === "loanRecall") return "Loan recall";
+  if (/\bloan\b/i.test(String(row?.fee ?? ""))) return "Loan";
+  return "Permanent";
+}
+
+function playerCareerMoves(p) {
+  const nameKey = playerCareerNameKey(p?.name);
+  const pid = String(p?.id ?? "").trim();
+  if (!nameKey && !pid) return [];
+  const team = teamById.get(p?.teamId);
+  const teamKeys = new Set(clubNameMatchKeys(team?.name));
+  const nameCollision = (PLAYERS ?? []).filter((row) => playerCareerNameKey(row?.name) === nameKey).length > 1;
+  const cats = ["in", "promoted", "loanReturn", "out", "loanRecall"];
+  const hits = [];
+  for (const block of TRANSFERS ?? []) {
+    for (const category of cats) {
+      for (const row of block?.[category] ?? []) {
+        const rowPid = String(row?.playerId ?? "").trim();
+        if (rowPid && pid) {
+          if (rowPid !== pid) continue;
+        } else {
+          if (!nameKey || playerCareerNameKey(row?.player) !== nameKey) continue;
+          if (nameCollision) {
+            const clubs = [row.club, row.otherClub].flatMap((club) => clubNameMatchKeys(club));
+            const involvesCurrent = clubs.some((key) => teamKeys.has(key));
+            if (!involvesCurrent && block.leagueId !== team?.leagueId) continue;
+          }
+        }
+        hits.push({
+          ...row,
+          leagueId: block.leagueId,
+          category,
+          kind: transferMoveKind(row, category),
+          arrival: category === "in" || category === "promoted" || category === "loanReturn",
+        });
+      }
+    }
+  }
+  const seen = new Set();
+  const deduped = [];
+  for (const row of sortTransfersNewestFirst(hits)) {
+    const clubs = [careerClubCanonicalKey(row.club), careerClubCanonicalKey(row.otherClub)].filter(Boolean).sort().join("|");
+    const key = `${transferDateSortTs(row.date)}|${clubs}|${row.kind}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(row);
+  }
+  return deduped;
+}
+
+function careerClubCanonicalKey(clubName) {
+  const keys = clubNameMatchKeys(clubName);
+  if (!keys.length) return "";
+  return keys.reduce((best, key) => (key.length >= best.length ? key : best), keys[0]);
+}
+
+function careerClubsMatch(a, b) {
+  const left = new Set(clubNameMatchKeys(a));
+  if (!left.size) return false;
+  return clubNameMatchKeys(b).some((key) => left.has(key));
+}
+
+function isRecordedCareerClub(clubName) {
+  const key = normalizeClubKey(clubName);
+  if (!key || key === "—") return false;
+  return !["retired", "released", "free", "free agent", "unknown", "none", "n a"].includes(key);
+}
+
+function careerClubCrestHtml(clubName, leagueId) {
+  const team = resolveTeamByClubName(clubName, leagueId);
+  if (team) return teamCrestHtml(team, { className: "player-career__crest", size: 32 });
+  const initials = String(clubName ?? "?")
+    .split(/\s+/)
+    .map((w) => w[0])
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
+  return `<span class="team-crest-shell team-crest-shell--sm team-crest-shell--fallback player-career__crest" aria-hidden="true">${escapeHtml(initials || "?")}</span>`;
+}
+
+function playerRoleDisplay(p) {
+  const tag = playerPrimaryRoleTag(p);
+  const named = lineupTagDisplayName(tag);
+  if (named && named !== tag) return named;
+  return String(p?.role ?? POS_LABEL[p?.pos] ?? p?.pos ?? tag ?? "").trim();
+}
+
+function renderPlayerProfileHero(p, team, { leagueId = "", compact = false } = {}) {
+  const displayName = stripCaptainSuffix(p?.name);
+  const cap = isCaptainPlayer(p) ? `<span class="squad-cap" title="Captain">C</span>` : "";
+  const lid = leagueId || team?.leagueId || "";
+  const arrivalKind = squadArrivalKindForPlayer(p, squadArrivalsByPlayerName(lid, p?.teamId));
+  const arrivalBadge = squadArrivalBadgeHtml(arrivalKind);
+  const showClub = isWorldCupLeague(lid) && leagueFeatureOn(lid, "playerClub");
+  const role = playerRoleDisplay(p);
+  const nat = String(p?.nationality ?? "").trim();
+  const crest = teamCrestHtml(team, { className: "squad-profile-hero__crest", size: compact ? 32 : 40 });
+  const nameTag = compact ? "div" : "h2";
+  return `<div class="squad-profile-hero${compact ? " squad-profile-hero--compact" : ""}">
+    <div class="squad-profile-hero__identity">
+      ${crest}
+      <span class="squad-profile-num" aria-hidden="true">${escapeHtml(formatPlayerJerseyNumber(p?.number))}</span>
+    </div>
+    <div class="squad-profile-copy min-w-0">
+      <div class="squad-profile-name-row">
+        <${nameTag} class="squad-profile-name mb-0">${escapeHtml(displayName)}${cap}${arrivalBadge}</${nameTag}>
+        ${playerSocialHtml(p)}
+      </div>
+      <p class="squad-profile-club mb-0">
+        ${escapeHtml(team?.name ?? "—")}${role ? ` · ${escapeHtml(role)}` : ""}${showClub && p?.club ? ` · ${escapeHtml(p.club)}` : ""}
+      </p>
+      ${
+        nat
+          ? `<p class="squad-profile-nat mb-0">${squadFlagHtml(p)}<span>${escapeHtml(nat)}</span></p>`
+          : ""
+      }
+    </div>
+  </div>`;
+}
+
+function renderPlayerCareerHistory(p, team, { compact = false } = {}) {
+  const currentClub = String(team?.name ?? "").trim();
+  const moves = playerCareerMoves(p);
+  const latestArrival = moves.find((row) => row.arrival && careerClubsMatch(row.club, currentClub));
+  const previous = [];
+  const seen = new Set([careerClubCanonicalKey(currentClub)].filter(Boolean));
+  for (const row of moves) {
+    const candidates = [row.otherClub, row.club];
+    for (const club of candidates) {
+      if (!isRecordedCareerClub(club)) continue;
+      const key = careerClubCanonicalKey(club);
+      if (!key || seen.has(key) || careerClubsMatch(club, currentClub)) continue;
+      seen.add(key);
+      previous.push({
+        club: String(club).trim(),
+        date: String(row.date ?? "").trim(),
+        kind: row.kind,
+        leagueId: row.leagueId,
+      });
+    }
+  }
+  if (compact) {
+    if (!previous.length && !latestArrival) return "";
+    const prev = previous[0];
+    const bits = [
+      latestArrival?.date ? `Joined ${latestArrival.date}` : "",
+      prev ? `Previous: ${prev.club}` : "",
+    ].filter(Boolean);
+    if (!bits.length) return "";
+    return `<p class="player-career-teaser">${escapeHtml(bits.join(" · "))}</p>`;
+  }
+
+  const currentDetail = [
+    latestArrival?.date ? `${latestArrival.date} – now` : "Current club",
+    latestArrival?.kind || "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const currentHtml = currentClub
+    ? `<li class="player-career__row is-current">
+        ${teamCrestHtml(team, { className: "player-career__crest", size: 32 })}
+        <div class="player-career__copy">
+          <p class="player-career__club">${escapeHtml(currentClub)} <span class="player-career__now">Current</span></p>
+          <p class="player-career__meta">${escapeHtml(currentDetail)}</p>
+        </div>
+      </li>`
     : "";
 
-  const clubHistory = playerPositionHistoryByClub(p, leagueId);
-  const clubHtml =
-    clubHistory.length > 1
-      ? `<div class="squad-profile-club-history" aria-label="Appearances by club">
-        <p class="squad-profile-pos-trail__sub">By club (from match positions — no transfer dates)</p>
-        <ul class="squad-profile-club-history__list">
-          ${clubHistory
-            .map((c) => {
-              const cur = c.isCurrent ? ` <span class="squad-profile-club-history__current">current</span>` : "";
-              const pos = c.positionsSummary ? ` · ${escapeHtml(c.positionsSummary)}` : "";
-              return `<li><strong>${escapeHtml(c.teamName)}</strong>${cur} — ${c.apps} app${c.apps === 1 ? "" : "s"}${pos}</li>`;
-            })
-            .join("")}
-        </ul>
-      </div>`
-      : "";
+  const previousHtml = previous
+    .map((row) => {
+      const meta = [row.date ? `Until ${row.date}` : "", row.kind].filter(Boolean).join(" · ");
+      return `<li class="player-career__row">
+        ${careerClubCrestHtml(row.club, row.leagueId)}
+        <div class="player-career__copy">
+          <p class="player-career__club">${escapeHtml(row.club)}</p>
+          ${meta ? `<p class="player-career__meta">${escapeHtml(meta)}</p>` : ""}
+        </div>
+      </li>`;
+    })
+    .join("");
 
-  return `<div class="squad-profile-pos-trail">
-    ${fotmobHtml}
-    ${recentHtml}
-    ${clubHtml}
-  </div>`;
+  const emptyHtml =
+    !currentClub && !previous.length && !latestArrival
+      ? `<p class="squad-profile-pos-empty">No transfer history recorded for this player.</p>`
+      : !previous.length && !latestArrival
+        ? `<p class="squad-profile-pos-empty">No earlier clubs recorded in transfer history.</p>`
+        : "";
+
+  return `<section class="player-career" aria-label="Career history">
+    <h3 class="player-full__sub">Career history</h3>
+    ${currentHtml || previousHtml ? `<ol class="player-career__list">${currentHtml}${previousHtml}</ol>` : ""}
+    ${emptyHtml}
+  </section>`;
 }
 
 /** @deprecated use renderPlayerPositionLog */
@@ -6519,22 +6722,12 @@ function openPlayerFullProfile(p, startsMap = new Map(), leagueId) {
   const team = teamById.get(p.teamId);
   const lid = leagueId || team?.leagueId || "";
   const displayName = stripCaptainSuffix(p.name);
-  const role = p.role ?? POS_LABEL[p.pos] ?? p.pos;
-  const cap = isCaptainPlayer(p) ? `<span class="squad-cap" title="Captain">C</span>` : "";
-  const stats = playerSeasonStats(p, lid, startsMap);
-  const transfers = findPlayerTransfers(p, lid, p.teamId);
   const ageLabel = formatPlayerAge(p);
   const height = Number(p.heightCm) > 0 ? `${Math.round(Number(p.heightCm))} cm` : "";
   const foot = String(p.foot ?? "").trim();
-  const showNat = leagueFeatureOn(lid, "playerNationality");
   const showClub = isWorldCupLeague(lid) && leagueFeatureOn(lid, "playerClub");
-  const arrivalKind = squadArrivalKindForPlayer(p, squadArrivalsByPlayerName(lid, p.teamId));
-  const arrivalBadge = squadArrivalBadgeHtml(arrivalKind);
 
   const detailCards = [
-    showNat && p.nationality
-      ? `<div class="squad-profile-stat"><span class="squad-profile-stat-label">Nationality</span><span class="squad-profile-stat-value">${squadFlagHtml(p)} ${escapeHtml(p.nationality)}</span></div>`
-      : "",
     ageLabel
       ? `<div class="squad-profile-stat"><span class="squad-profile-stat-label">Age</span><span class="squad-profile-stat-value">${escapeHtml(ageLabel)}</span></div>`
       : "",
@@ -6555,23 +6748,10 @@ function openPlayerFullProfile(p, startsMap = new Map(), leagueId) {
   wrap.innerHTML = `
     <article class="player-full" aria-label="${escapeHtml(displayName)} profile">
       <button type="button" class="player-full__back" id="playerProfileBack">← Back to roster</button>
-      <div class="squad-profile-hero">
-        <span class="squad-profile-num" aria-hidden="true">${escapeHtml(formatPlayerJerseyNumber(p.number))}</span>
-        <div class="squad-profile-copy min-w-0">
-          <div class="squad-profile-name-row">
-            <h2 class="squad-profile-name mb-0">${escapeHtml(displayName)}${cap}${arrivalBadge}</h2>
-            ${playerSocialHtml(p)}
-          </div>
-          <p class="squad-profile-club mb-0">${escapeHtml(team?.name ?? "—")} · ${escapeHtml(role)}</p>
-        </div>
-      </div>
+      ${renderPlayerProfileHero(p, team, { leagueId: lid })}
       ${renderPlayerPositionLog(p, lid)}
       ${detailCards.length ? `<div class="squad-profile-grid">${detailCards.join("")}</div>` : ""}
-      ${
-        transfers.length
-          ? `<div class="player-full__moves"><h3 class="player-full__sub">Transfer history</h3>${transfers.map((t) => renderPlayerTransferCard(t, { compact: false })).join("")}</div>`
-          : ""
-      }
+      ${renderPlayerCareerHistory(p, team)}
     </article>
   `;
   wrap.hidden = false;
@@ -6627,26 +6807,10 @@ function playerSocialHtml(p) {
 
 function openPlayerModal(p, startsMap = new Map(), leagueId) {
   const team = teamById.get(p.teamId);
-  const role = p.role ?? POS_LABEL[p.pos] ?? p.pos;
-  const cap = isCaptainPlayer(p) ? `<span class="squad-cap" title="Captain">C</span>` : "";
   const displayName = stripCaptainSuffix(p.name);
   const lid = leagueId ?? team?.leagueId ?? "";
-  const arrivalKind = squadArrivalKindForPlayer(p, squadArrivalsByPlayerName(lid, p.teamId));
-  const arrivalBadge = squadArrivalBadgeHtml(arrivalKind);
   const showClub = isWorldCupLeague(lid) && leagueFeatureOn(lid, "playerClub");
-  const showNat = leagueFeatureOn(lid, "playerNationality");
-  const stats = playerSeasonStats(p, lid, startsMap);
-  const recent = findPlayerTransfers(p, lid, p.teamId)[0] ?? null;
   const ageLabel = formatPlayerAge(p);
-  const natRow = showNat
-    ? `<div class="squad-profile-stat">
-            <span class="squad-profile-stat-label">Nationality</span>
-            <span class="squad-profile-stat-value">
-              ${squadFlagHtml(p)}
-              ${escapeHtml(p.nationality ?? "—")}
-            </span>
-          </div>`
-    : "";
   const ageRow = ageLabel
     ? `<div class="squad-profile-stat">
             <span class="squad-profile-stat-label">Age</span>
@@ -6663,25 +6827,16 @@ function openPlayerModal(p, startsMap = new Map(), leagueId) {
   openModal({
     title: displayName,
     compact: true,
+    variant: "profile",
     showDismiss: false,
     primaryLabel: "View full profile →",
     onPrimary: () => openPlayerFullProfile(p, startsMap, lid),
     bodyHtml: `
       <div class="squad-profile squad-profile--preview">
-        <div class="squad-profile-hero">
-          <span class="squad-profile-num" aria-hidden="true">${escapeHtml(formatPlayerJerseyNumber(p.number))}</span>
-          <div class="squad-profile-copy min-w-0">
-            <div class="squad-profile-name-row">
-              <div class="squad-profile-name">${escapeHtml(displayName)}${cap}${arrivalBadge}</div>
-              ${playerSocialHtml(p)}
-            </div>
-            <div class="squad-profile-club">${escapeHtml(team?.name ?? "—")} · ${escapeHtml(role)}${showClub && p.club ? ` · ${escapeHtml(p.club)}` : ""}</div>
-          </div>
-        </div>
-        ${renderPlayerStatsRow(stats)}
-        ${renderPlayerPositionLog(p, lid)}
-        ${[natRow, ageRow, clubRow].some(Boolean) ? `<div class="squad-profile-grid">${natRow}${ageRow}${clubRow}</div>` : ""}
-        ${renderPlayerTransferCard(recent)}
+        ${renderPlayerProfileHero(p, team, { leagueId: lid, compact: true })}
+        ${renderPlayerPositionLog(p, lid, { compact: true })}
+        ${[ageRow, clubRow].some(Boolean) ? `<div class="squad-profile-grid">${ageRow}${clubRow}</div>` : ""}
+        ${renderPlayerCareerHistory(p, team, { compact: true })}
       </div>
     `,
   });
