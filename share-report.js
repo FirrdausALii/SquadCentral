@@ -463,6 +463,7 @@
       showNat = true,
       showClub = false,
       logoSrc = "./logo.png",
+      kitSide = "home",
     } = options;
     const assets = await loadReportAssets(team, logoSrc);
     const flags = await loadFlagMap(players.map((p) => p.nationality));
@@ -513,12 +514,21 @@
           const mid = y + ROW_H / 2 + 5;
           let x = box.innerX;
           if (showNumber) {
-            ctx.textAlign = "left";
-            ctx.fillStyle = THEME.faint;
-            ctx.font = `700 18px ${FONT}`;
-            ctx.fillText(String(p.number ?? ""), x, mid);
+            if (typeof TeamKits !== "undefined" && typeof TeamKits.drawJersey === "function") {
+              TeamKits.drawJersey(ctx, x + 16, y + ROW_H / 2, TeamKits.resolveKit(team, kitSide), p.number, 28, {
+                view: typeof TeamKits.publicView === "function" ? TeamKits.publicView(team) : "front",
+                name: typeof TeamKits.playerKitName === "function" ? TeamKits.playerKitName(p.name) : p.name,
+                simple: true,                team,
+              });
+            } else {
+              ctx.textAlign = "left";
+              ctx.fillStyle = THEME.faint;
+              ctx.font = `700 18px ${FONT}`;
+              ctx.fillText(String(p.number ?? ""), x, mid);
+            }
             x += 46;
           }
+          ctx.textAlign = "left";
           ctx.fillStyle = THEME.text;
           ctx.font = `650 21px ${FONT}`;
           const name = stripCaptain(p.name);
@@ -620,6 +630,7 @@
       depth,
       players = [],
       logoSrc = "./logo.png",
+      kitSide = "home",
     } = options;
     const SD =
       typeof SquadDepth !== "undefined"
@@ -664,19 +675,37 @@
 
     const innerY = pitchY + 36;
     const innerH = pitchH - 72;
+    const kit = typeof TeamKits !== "undefined" ? TeamKits.resolveKit(team, kitSide) : null;
+    const drawSlotJerseys = (cx, cy, players) => {
+      const list = (players ?? []).slice(0, 2);
+      if (!list.length || !kit) return false;
+      const size = list.length > 1 ? 30 : 36;
+      list.forEach((p, i) => {
+        const ox = list.length > 1 ? (i === 0 ? -16 : 16) : 0;
+        TeamKits.drawJersey(ctx, cx + ox, cy, kit, p.number, size, {
+          view: typeof TeamKits.publicView === "function" ? TeamKits.publicView(team) : "front",
+          name: typeof TeamKits.playerKitName === "function" ? TeamKits.playerKitName(p.name) : p.name,
+          team,
+          simple: true,
+        });
+      });
+      return true;
+    };
     if (gks.length) {
       const gx = pitchX + pitchW / 2;
       const gy = innerY + innerH * 0.9;
-      ctx.beginPath();
-      ctx.arc(gx, gy - 28, 18, 0, Math.PI * 2);
-      ctx.fillStyle = "#f59e0b";
-      ctx.fill();
-      ctx.fillStyle = "#422006";
-      ctx.font = `800 12px ${FONT}`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("GK", gx, gy - 27);
-      ctx.textBaseline = "alphabetic";
+      if (!drawSlotJerseys(gx, gy - 28, gks)) {
+        ctx.beginPath();
+        ctx.arc(gx, gy - 28, 18, 0, Math.PI * 2);
+        ctx.fillStyle = "#f59e0b";
+        ctx.fill();
+        ctx.fillStyle = "#422006";
+        ctx.font = `800 12px ${FONT}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("GK", gx, gy - 27);
+        ctx.textBaseline = "alphabetic";
+      }
       drawDepthNames(ctx, gx, gy - 4, gks, 220);
     }
     outfieldRows.forEach((row, r) => {
@@ -685,16 +714,18 @@
         const leftPct = (c + 1) / (row.length + 1);
         const px = pitchX + leftPct * pitchW;
         const py = innerY + topPct * innerH;
-        ctx.beginPath();
-        ctx.arc(px, py - 22, 16, 0, Math.PI * 2);
-        ctx.fillStyle = "#ffffff";
-        ctx.fill();
-        ctx.fillStyle = "#0b1120";
-        ctx.font = `800 11px ${FONT}`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(String(slot.tag ?? "").toUpperCase(), px, py - 21);
-        ctx.textBaseline = "alphabetic";
+        if (!drawSlotJerseys(px, py - 22, slot.players)) {
+          ctx.beginPath();
+          ctx.arc(px, py - 22, 16, 0, Math.PI * 2);
+          ctx.fillStyle = "#ffffff";
+          ctx.fill();
+          ctx.fillStyle = "#0b1120";
+          ctx.font = `800 11px ${FONT}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(String(slot.tag ?? "").toUpperCase(), px, py - 21);
+          ctx.textBaseline = "alphabetic";
+        }
         drawDepthNames(ctx, px, py - 2, slot.players, Math.max(120, pitchW / (row.length + 0.6)));
       });
     });

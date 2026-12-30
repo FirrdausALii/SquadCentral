@@ -64,6 +64,16 @@ let bulkPosEntrySlots = [];
 let bulkPosEntrySelected = 0;
 let bulkPosEntrySaveBusy = false;
 let bulkPosEntryUndo = null;
+/** Manual bulk entry stays the default. SofaScore import is in-memory until counts are saved. */
+let bulkPosEntryMode = "manual";
+let bulkPosImportBusy = false;
+let bulkPosImportInput = "";
+let bulkPosImportError = "";
+let bulkPosImportMatch = null;
+let bulkPosImportSides = null;
+let bulkPosImportSide = "";
+let bulkPosImportReview = [];
+let bulkPosImportEventId = "";
 /** Phase 9B Overview club filter (empty = all clubs in league). */
 let playersOverviewClubFilter = "";
 /** @type {{ tmPlayers: object[], diff: object, clubId: number, ignoredAdd?: Set<string>, ignoredRemove?: Set<string>, ignoredUpdate?: Set<string> } | null} */
@@ -8090,6 +8100,9 @@ function panelTeams() {
         <p class="teams-empty__text">Add your first club below — it will appear on the public site and in matchweek editors.</p>
       </div>`;
 
+  teamKitSide = "home";
+  teamKitDraft = defaultTeamKitDraft({ colors: ["#2de2e6", "#111827"] });
+
   return `
     <div class="mw-page teams-page">
       <header class="mw-hero mw-hero--stadium">
@@ -8183,6 +8196,9 @@ function panelTeams() {
           </div>
           <div class="col-6 col-md-6 col-lg-3">
             <div class="mw-field"><label for="teamC2">Color 2</label><input id="teamC2" class="mw-input mw-input--color" type="color" value="#111827" /></div>
+          </div>
+          <div class="col-12">
+            ${teamKitConfigHtml()}
           </div>
         </div>
         <div class="teams-form-footer">
@@ -11353,6 +11369,13 @@ function panelPlayers() {
               <input id="playerRole" class="mw-input" placeholder="CB, CM, CF…" list="playerRoleList" autocomplete="off" />
               <datalist id="playerRoleList">${PLAYER_ROLE_ORDER.map((role) => `<option value="${role}"></option>`).join("")}</datalist>
               <p class="mw-field-note admin-muted" id="playerRoleNote">Specific spot — used for default squad sort order. ST saves as CF, CDM as DM, CAM as AM.</p>
+            </div>
+          </div>
+          <div class="col-12">
+            <div class="mw-field">
+              <span class="mw-field-label" id="playerSecondaryRolesLabel">Secondary positions <span class="admin-muted">(optional)</span></span>
+              <p class="mw-field-note admin-muted" id="playerSecondaryRolesNote">Additional spots this player can fill. The primary playing role is excluded. Goalkeepers stay goalkeeper-only.</p>
+              <div class="player-secondary-roles" id="playerSecondaryRoles" role="group" aria-labelledby="playerSecondaryRolesLabel">${playerSecondaryRoleFieldsHtml()}</div>
             </div>
           </div>
           <div class="col-12">
@@ -21333,7 +21356,558 @@ function bindTeamRowDragSort() {
   list.addEventListener("touchcancel", endTouch);
 }
 
+let teamKitDraft = null;
+let teamKitSide = "home";
+let teamKitPreviewView = "front";
+let teamKitShowCrest = true;
+let teamKitAdvancedOpen = false;
+
+function teamKitFormTeam() {
+  return {
+    colors: [$("#teamC1")?.value || "#2de2e6", $("#teamC2")?.value || "#111827"],
+    logo: $("#teamLogo")?.value?.trim() || "",
+    leagueId: typeof leagueFilter !== "undefined" ? leagueFilter : "",
+  };
+}
+
+function teamKitPreviewName() {
+  const name = $("#teamName")?.value?.trim();
+  return name ? name.split(/\s+/).slice(-1)[0] : "PLAYER";
+}
+
+function teamKitCrestSrc() {
+  return teamKitShowCrest ? $("#teamLogo")?.value?.trim() || "" : "";
+}
+
+function teamKitReadabilityNote(kit) {
+  if (typeof TeamKits === "undefined" || !kit) return "";
+  const raw = $("#teamKitNumberHex")?.value || kit.number;
+  const check = TeamKits.numberReadability(kit, raw);
+  if (check.ok) return "";
+  return `Shirt number contrast is low against this kit. Preview uses an outline and ${check.suggested} so the number stays readable.`;
+}
+
+function defaultTeamKitDraft(team) {
+  const src = team || teamKitFormTeam();
+  return {
+    home: typeof TeamKits !== "undefined" ? TeamKits.resolveKit(src, "home") : null,
+    away: typeof TeamKits !== "undefined" ? TeamKits.resolveKit(src, "away") : null,
+  };
+}
+
+function teamKitPreviewHtml(kit) {
+  const view = teamKitPreviewView === "back" ? "back" : "front";
+  return TeamKits.renderSvg({
+    team: teamKitFormTeam(),
+    kit,
+    number: "10",
+    name: teamKitPreviewName(),
+    size: 168,
+    view,
+    crest: view === "front" ? teamKitCrestSrc() : "",
+    showCrest: view === "front" && teamKitShowCrest,
+    title: `${teamKitSide} ${view} kit preview`,
+  });
+}
+
+function teamKitAssetLabel(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "None";
+  if (/^ka_/i.test(raw)) return "Uploaded image";
+  return raw;
+}
+
+function teamKitPublicImageValue(value) {
+  const raw = String(value || "").trim();
+  if (!raw || /^ka_/i.test(raw)) return "";
+  return raw;
+}
+
+function teamKitConfigHtml() {
+  if (typeof TeamKits === "undefined") return "";
+  if (!teamKitDraft) teamKitDraft = defaultTeamKitDraft({ colors: ["#2de2e6", "#111827"] });
+  const kit = teamKitDraft[teamKitSide] || TeamKits.fallbackKit(teamKitFormTeam(), teamKitSide);
+  const patternOpts = TeamKits.PATTERNS.map(
+    (p) => `<option value="${esc(p)}"${p === kit.pattern ? " selected" : ""}>${esc(TeamKits.PATTERN_LABELS[p] || p)}</option>`,
+  ).join("");
+  const colorField = (id, label, value) => `
+    <div class="mw-field team-kit-color">
+      <input id="${id}" class="mw-input mw-input--color" type="color" value="${esc(value)}" />
+      <div>
+        <label for="${id}Hex">${esc(label)}</label>
+        <input id="${id}Hex" class="mw-input" value="${esc(value)}" maxlength="7" spellcheck="false" autocomplete="off" />
+      </div>
+    </div>`;
+  const warning = teamKitReadabilityNote(kit);
+  const logo = $("#teamLogo")?.value?.trim() || "";
+  const collarOpts = (TeamKits.COLLAR_STYLES || ["round", "v", "polo"])
+    .map((style) => `<option value="${esc(style)}"${style === (kit.collarStyle || "round") ? " selected" : ""}>${esc((TeamKits.COLLAR_LABELS && TeamKits.COLLAR_LABELS[style]) || style)}</option>`)
+    .join("");
+  const shoulderOn = Boolean(kit.shoulder);
+  const sideOn = Boolean(kit.sidePanel);
+  const stripesOn = Boolean(kit.shoulderStripes);
+  const photoOn = Boolean(kit.imageUrl || kit.imageId);
+  return `<section class="team-kit-config" id="teamKitConfig">
+    <div class="team-kit-config__head">
+      <h4>Team Kit Configuration</h4>
+      <p class="admin-muted mb-0">Set separate home and away kits. Public squads use the home kit; Squad Depth can switch kits.</p>
+    </div>
+    <div class="team-kit-config__layout">
+      <div class="team-kit-controls">
+        <div class="team-kit-sides" role="group" aria-label="Kit side">
+          <button type="button" data-kit-side="home" class="${teamKitSide === "home" ? "is-active" : ""}">Home</button>
+          <button type="button" data-kit-side="away" class="${teamKitSide === "away" ? "is-active" : ""}">Away</button>
+        </div>
+        <div class="mw-field">
+          <label for="teamKitPattern">Pattern</label>
+          <select id="teamKitPattern" class="mw-select">${patternOpts}</select>
+        </div>
+        <div class="team-kit-colors">
+          ${colorField("teamKitPrimary", "Body colour", kit.primary)}
+          ${colorField("teamKitSecondary", "Sleeve colour", kit.sleeve || kit.secondary)}
+          <div class="mw-field team-kit-color"${TeamKits.patternUsesColour?.(kit.pattern) ? "" : " hidden"}>
+            <input id="teamKitPatternColor" class="mw-input mw-input--color" type="color" value="${esc(kit.patternColor || kit.sleeve || kit.secondary)}" />
+            <div>
+              <label for="teamKitPatternColorHex">Pattern colour</label>
+              <input id="teamKitPatternColorHex" class="mw-input" value="${esc(kit.patternColor || kit.sleeve || kit.secondary)}" maxlength="7" spellcheck="false" autocomplete="off" />
+            </div>
+          </div>
+          ${colorField("teamKitTrim", "Collar colour", kit.collar || kit.trim)}
+          ${colorField("teamKitCuff", "Cuff colour", kit.cuff || kit.sleeve || kit.secondary)}
+          ${colorField("teamKitHem", "Hem colour", kit.hem || kit.collar || kit.trim)}
+          ${colorField("teamKitNumber", "Name / number colour", kit.number)}
+        </div>
+        <div class="mw-field team-kit-stripe"${kit.pattern === "zigzag" ? "" : " hidden"}>
+          <label for="teamKitPatternScale">Pattern scale</label>
+          <input id="teamKitPatternScale" type="range" min="8" max="28" step="1" value="${esc(String(kit.patternScale || 14))}" />
+          <label for="teamKitPatternOpacity">Pattern opacity</label>
+          <input id="teamKitPatternOpacity" type="range" min="0.15" max="1" step="0.05" value="${esc(String(kit.patternOpacity || 0.85))}" />
+        </div>
+        <div class="team-kit-colors">
+          <div class="mw-field team-kit-color">
+            <input id="teamKitTrimAccent" class="mw-input mw-input--color" type="color" value="${esc(kit.trimAccent || "#f5d76e")}" />
+            <div>
+              <label for="teamKitTrimAccentHex">Second trim colour</label>
+              <input id="teamKitTrimAccentHex" class="mw-input" value="${esc(kit.trimAccent || "")}" maxlength="7" spellcheck="false" autocomplete="off" placeholder="Leave blank for one colour" />
+            </div>
+          </div>
+        </div>
+        <div class="team-kit-upload__row">
+          <button type="button" class="mw-btn-ghost" id="btnClearTrimAccent"${kit.trimAccent ? "" : " disabled"}>Clear second trim colour</button>
+        </div>
+        <p class="team-kit-note">Optional. A second colour draws a thin line on the collar and cuffs. Leave the field blank for a single colour.</p>
+        <div class="mw-field">
+          <label for="teamKitCollarStyle">Collar style</label>
+          <select id="teamKitCollarStyle" class="mw-select">${collarOpts}</select>
+        </div>
+        <label class="team-kit-advanced__toggle">
+          <input type="checkbox" id="teamKitShoulderStripesOn"${stripesOn ? " checked" : ""} />
+          Shoulder stripes
+        </label>
+        <div class="team-kit-colors">
+          ${colorField("teamKitShoulderStripe", "Shoulder stripe colour", kit.shoulderStripeColor || "#ffffff")}
+        </div>
+        <div class="mw-field">
+          <label for="teamKitShoulderStripeCount">Shoulder stripe count</label>
+          <select id="teamKitShoulderStripeCount" class="mw-select">
+            ${[1, 2, 3].map((n) => `<option value="${n}"${Number(kit.shoulderStripeCount || 3) === n ? " selected" : ""}>${n}</option>`).join("")}
+          </select>
+        </div>
+        <div class="team-kit-upload">
+          <div class="mw-field mb-0">
+            <label for="teamKitSponsorText">Sponsor text</label>
+            <input id="teamKitSponsorText" class="mw-input" value="${esc(kit.sponsorText || "")}" maxlength="22" spellcheck="false" />
+          </div>
+          <div class="mw-field mb-0">
+            <label for="teamKitSponsorLine2">Sponsor second line</label>
+            <input id="teamKitSponsorLine2" class="mw-input" value="${esc(kit.sponsorLine2 || "")}" maxlength="22" spellcheck="false" placeholder="Smaller line under the sponsor" />
+          </div>
+          <div class="team-kit-colors">
+            ${colorField("teamKitSponsorColor", "Sponsor colour", kit.sponsorColor || kit.number)}
+          </div>
+          <div class="mw-field">
+            <label for="teamKitSponsorSize">Sponsor size</label>
+            <input id="teamKitSponsorSize" type="range" min="3.5" max="11" step="0.1" value="${esc(String(kit.sponsorSize || 6.2))}" />
+          </div>
+          <div class="team-kit-colors">
+            <div class="mw-field">
+              <label for="teamKitSponsorX">Sponsor left / right</label>
+              <input id="teamKitSponsorX" type="range" min="20" max="80" step="1" value="${esc(String(kit.sponsorX || 50))}" />
+            </div>
+            <div class="mw-field">
+              <label for="teamKitSponsorY">Sponsor up / down</label>
+              <input id="teamKitSponsorY" type="range" min="28" max="70" step="1" value="${esc(String(kit.sponsorY || 46))}" />
+            </div>
+          </div>
+          <div class="mw-field mb-0">
+            <label for="teamKitSponsorLogoUrl">Sponsor logo URL</label>
+            <input id="teamKitSponsorLogoUrl" class="mw-input" value="${esc(teamKitPublicImageValue(kit.sponsorLogo))}" spellcheck="false" placeholder="https://… or images/…" />
+          </div>
+          <div class="team-kit-upload__row">
+            <input id="teamKitSponsorLogoFile" type="file" accept="image/png" />
+            <button type="button" class="mw-btn-ghost" id="btnClearSponsorLogo">Remove sponsor logo</button>
+          </div>
+          <p class="team-kit-note">Sponsor logo: ${esc(teamKitAssetLabel(kit.sponsorLogo))}</p>
+          <div class="team-kit-upload__row">
+            <label class="team-kit-note" for="teamKitMakerLogoFile">Maker logo (PNG upload only)</label>
+            <input id="teamKitMakerLogoFile" type="file" accept="image/png" />
+            <button type="button" class="mw-btn-ghost" id="btnClearMakerLogo">Remove maker logo</button>
+          </div>
+          <p class="team-kit-note">Maker logo: ${esc(teamKitAssetLabel(kit.makerLogo))}. It sits opposite the crest.</p>
+          <div class="mw-field mb-0">
+            <label for="teamKitCrestUrl">Crest for this kit</label>
+            <input id="teamKitCrestUrl" class="mw-input" value="${esc(teamKitPublicImageValue(kit.crestLogo))}" spellcheck="false" placeholder="Leave blank to use the club crest" />
+          </div>
+          <div class="team-kit-upload__row">
+            <input id="teamKitCrestFile" type="file" accept="image/png" />
+            <button type="button" class="mw-btn-ghost" id="btnClearKitCrest">Use club crest</button>
+          </div>
+          <p class="team-kit-note">Kit crest: ${esc(teamKitAssetLabel(kit.crestLogo))}. Home and Away can use different crests.</p>
+          <div class="mw-field mb-0">
+            <label for="teamKitImageUrl">Kit image override URL</label>
+            <input id="teamKitImageUrl" class="mw-input" value="${esc(kit.imageUrl || "")}" spellcheck="false" placeholder="Transparent PNG URL" />
+          </div>
+          <div class="team-kit-upload__row">
+            <input id="teamKitImageFile" type="file" accept="image/png" />
+            <button type="button" class="mw-btn-ghost" id="btnClearKitImage"${photoOn ? "" : " disabled"}>Remove kit image</button>
+          </div>
+          <p class="team-kit-note">Uploads are resized to 512px and stored in this browser’s IndexedDB. Team JSON keeps only a short image id or URL, so localStorage and data.json stay small. Use a public URL if the photo must appear after GitHub or Firebase publish.</p>
+        </div>
+        <div class="mw-field team-kit-stripe"${TeamKits.patternUsesStripes?.(kit.pattern) ? "" : " hidden"}>
+          <label for="teamKitStripeWidth">Stripe width</label>
+          <input id="teamKitStripeWidth" type="range" min="4" max="16" step="1" value="${esc(String(kit.stripeWidth || 7))}" />
+        </div>
+        <details class="team-kit-advanced" id="teamKitAdvanced"${teamKitAdvancedOpen ? " open" : ""}>
+          <summary>Advanced kit details</summary>
+          <div class="team-kit-advanced__body">
+            <div class="team-kit-colors">
+              ${colorField("teamKitSleeveLeft", "Left sleeve colour", kit.sleeveLeft || kit.sleeve || kit.secondary)}
+              ${colorField("teamKitSleeveRight", "Right sleeve colour", kit.sleeveRight || kit.sleeve || kit.secondary)}
+            </div>
+            <label class="team-kit-advanced__toggle">
+              <input type="checkbox" id="teamKitShoulderOn"${shoulderOn ? " checked" : ""} />
+              Shoulder panels
+            </label>
+            <div class="team-kit-colors">
+              ${colorField("teamKitShoulder", "Shoulder panel colour", kit.shoulder || kit.sleeve || kit.secondary)}
+            </div>
+            <label class="team-kit-advanced__toggle">
+              <input type="checkbox" id="teamKitSideOn"${sideOn ? " checked" : ""} />
+              Side panels
+            </label>
+            <div class="team-kit-colors">
+              ${colorField("teamKitSidePanel", "Side panel colour", kit.sidePanel || kit.collar || kit.trim)}
+            </div>
+          </div>
+        </details>
+        <button type="button" class="mw-btn-ghost" id="btnResetTeamKit">Reset ${teamKitSide === "away" ? "away" : "home"} kit</button>
+      </div>
+      <div class="team-kit-preview">
+        <div class="team-kit-preview__toolbar">
+          <div class="team-kit-views" role="group" aria-label="Preview side">
+            <button type="button" data-kit-view="front" class="${teamKitPreviewView === "front" ? "is-active" : ""}">Front</button>
+            <button type="button" data-kit-view="back" class="${teamKitPreviewView === "back" ? "is-active" : ""}">Back</button>
+          </div>
+        </div>
+        <div id="teamKitPreview">${teamKitPreviewHtml(kit)}</div>
+        <p class="team-kit-preview__label">${teamKitSide === "away" ? "Away" : "Home"} · ${teamKitPreviewView === "back" ? "Back" : "Front"} preview</p>
+        <label class="team-kit-crest-toggle">
+          <input type="checkbox" id="teamKitShowCrest"${teamKitShowCrest ? " checked" : ""}${logo ? "" : " disabled"} />
+          Show club crest on front
+        </label>
+        <p class="team-kit-warning" id="teamKitReadability"${warning ? "" : " hidden"}>${esc(warning)}</p>
+      </div>
+    </div>
+  </section>`;
+}
+
+function readTeamKitSideFromForm() {
+  if (typeof TeamKits === "undefined") return null;
+  const sleeve = $("#teamKitSecondaryHex")?.value || $("#teamKitSecondary")?.value;
+  return TeamKits.normalizeKit({
+    pattern: $("#teamKitPattern")?.value,
+    primary: $("#teamKitPrimaryHex")?.value || $("#teamKitPrimary")?.value,
+    sleeve,
+    sleeveLeft: $("#teamKitSleeveLeftHex")?.value || $("#teamKitSleeveLeft")?.value || sleeve,
+    sleeveRight: $("#teamKitSleeveRightHex")?.value || $("#teamKitSleeveRight")?.value || sleeve,
+    collar: $("#teamKitTrimHex")?.value || $("#teamKitTrim")?.value,
+    collarStyle: $("#teamKitCollarStyle")?.value || "round",
+    cuff: $("#teamKitCuffHex")?.value || $("#teamKitCuff")?.value,
+    hem: $("#teamKitHemHex")?.value || $("#teamKitHem")?.value,
+    shoulder: $("#teamKitShoulderOn")?.checked ? $("#teamKitShoulderHex")?.value || $("#teamKitShoulder")?.value : "",
+    sidePanel: $("#teamKitSideOn")?.checked ? $("#teamKitSidePanelHex")?.value || $("#teamKitSidePanel")?.value : "",
+    shoulderStripes: Boolean($("#teamKitShoulderStripesOn")?.checked),
+    shoulderStripeColor: $("#teamKitShoulderStripeHex")?.value || $("#teamKitShoulderStripe")?.value,
+    shoulderStripeCount: $("#teamKitShoulderStripeCount")?.value,
+    patternColor: $("#teamKitPatternColorHex")?.value || $("#teamKitPatternColor")?.value,
+    patternScale: $("#teamKitPatternScale")?.value,
+    patternOpacity: $("#teamKitPatternOpacity")?.value,
+    stripeWidth: $("#teamKitStripeWidth")?.value,
+    trimAccent: $("#teamKitTrimAccentHex")?.value?.trim() || "",
+    crestLogo: $("#teamKitCrestUrl")?.value?.trim() || teamKitDraft?.[teamKitSide]?.crestLogo || "",
+    number: $("#teamKitNumberHex")?.value || $("#teamKitNumber")?.value,
+    sponsorText: $("#teamKitSponsorText")?.value || "",
+    sponsorLine2: $("#teamKitSponsorLine2")?.value || "",
+    sponsorColor: $("#teamKitSponsorColorHex")?.value || $("#teamKitSponsorColor")?.value,
+    sponsorSize: $("#teamKitSponsorSize")?.value,
+    sponsorX: $("#teamKitSponsorX")?.value,
+    sponsorY: $("#teamKitSponsorY")?.value,
+    sponsorLogo: $("#teamKitSponsorLogoUrl")?.value?.trim() || teamKitDraft?.[teamKitSide]?.sponsorLogo || "",
+    makerLogo: teamKitDraft?.[teamKitSide]?.makerLogo || "",
+    imageUrl: $("#teamKitImageUrl")?.value?.trim() || "",
+    imageId: $("#teamKitImageUrl")?.value?.trim() ? "" : teamKitDraft?.[teamKitSide]?.imageId || "",
+  });
+}
+
+function syncTeamKitDraftFromForm() {
+  if (!teamKitDraft) teamKitDraft = defaultTeamKitDraft();
+  const kit = readTeamKitSideFromForm();
+  if (kit) teamKitDraft[teamKitSide] = kit;
+}
+
+function refreshTeamKitPreview() {
+  syncTeamKitDraftFromForm();
+  const preview = $("#teamKitPreview");
+  const kit = teamKitDraft?.[teamKitSide];
+  if (preview && kit && typeof TeamKits !== "undefined") {
+    preview.innerHTML = teamKitPreviewHtml(kit);
+  }
+  const warning = $("#teamKitReadability");
+  if (warning) {
+    const note = teamKitReadabilityNote(kit);
+    warning.hidden = !note;
+    warning.textContent = note;
+  }
+  const clearImage = $("#btnClearKitImage");
+  if (clearImage) clearImage.disabled = !(kit?.imageUrl || kit?.imageId);
+  const clearTrim = $("#btnClearTrimAccent");
+  if (clearTrim) clearTrim.disabled = !kit?.trimAccent;
+}
+
+function fillTeamKitForm(kit) {
+  if (!kit) return;
+  if ($("#teamKitPattern")) $("#teamKitPattern").value = kit.pattern;
+  const pairs = [
+    ["teamKitPrimary", kit.primary],
+    ["teamKitSecondary", kit.sleeve || kit.secondary],
+    ["teamKitPatternColor", kit.patternColor || kit.sleeve || kit.secondary],
+    ["teamKitTrim", kit.collar || kit.trim],
+    ["teamKitCuff", kit.cuff || kit.sleeve || kit.secondary],
+    ["teamKitHem", kit.hem || kit.collar || kit.trim],
+    ["teamKitSponsorColor", kit.sponsorColor || kit.number],
+    ["teamKitShoulderStripe", kit.shoulderStripeColor || "#ffffff"],
+    ["teamKitNumber", kit.number],
+    ["teamKitSleeveLeft", kit.sleeveLeft || kit.sleeve || kit.secondary],
+    ["teamKitSleeveRight", kit.sleeveRight || kit.sleeve || kit.secondary],
+    ["teamKitShoulder", kit.shoulder || kit.sleeve || kit.secondary],
+    ["teamKitSidePanel", kit.sidePanel || kit.collar || kit.trim],
+  ];
+  if ($("#teamKitCollarStyle")) $("#teamKitCollarStyle").value = kit.collarStyle || "round";
+  if ($("#teamKitShoulderOn")) $("#teamKitShoulderOn").checked = Boolean(kit.shoulder);
+  if ($("#teamKitSideOn")) $("#teamKitSideOn").checked = Boolean(kit.sidePanel);
+  if ($("#teamKitShoulderStripesOn")) $("#teamKitShoulderStripesOn").checked = Boolean(kit.shoulderStripes);
+  if ($("#teamKitShoulderStripeCount")) $("#teamKitShoulderStripeCount").value = String(kit.shoulderStripeCount || 3);
+  if ($("#teamKitPatternScale")) $("#teamKitPatternScale").value = String(kit.patternScale || 14);
+  if ($("#teamKitPatternOpacity")) $("#teamKitPatternOpacity").value = String(kit.patternOpacity || 0.85);
+  if ($("#teamKitTrimAccentHex")) $("#teamKitTrimAccentHex").value = kit.trimAccent || "";
+  if ($("#teamKitTrimAccent") && kit.trimAccent) $("#teamKitTrimAccent").value = kit.trimAccent;
+  if ($("#btnClearTrimAccent")) $("#btnClearTrimAccent").disabled = !kit.trimAccent;
+  if ($("#teamKitCrestUrl")) $("#teamKitCrestUrl").value = teamKitPublicImageValue(kit.crestLogo);
+  if ($("#teamKitSponsorText")) $("#teamKitSponsorText").value = kit.sponsorText || "";
+  if ($("#teamKitSponsorLine2")) $("#teamKitSponsorLine2").value = kit.sponsorLine2 || "";
+  if ($("#teamKitSponsorSize")) $("#teamKitSponsorSize").value = String(kit.sponsorSize || 6.2);
+  if ($("#teamKitSponsorX")) $("#teamKitSponsorX").value = String(kit.sponsorX || 50);
+  if ($("#teamKitSponsorY")) $("#teamKitSponsorY").value = String(kit.sponsorY || 46);
+  if ($("#teamKitImageUrl")) $("#teamKitImageUrl").value = kit.imageUrl || "";
+  for (const [id, value] of pairs) {
+    if ($(`#${id}`)) $(`#${id}`).value = value;
+    if ($(`#${id}Hex`)) $(`#${id}Hex`).value = value;
+  }
+  if ($("#teamKitStripeWidth")) $("#teamKitStripeWidth").value = String(kit.stripeWidth || 7);
+  refreshTeamKitPreview();
+}
+
+function rerenderTeamKitConfig() {
+  const host = $("#teamKitConfig");
+  if (!host) return;
+  host.outerHTML = teamKitConfigHtml();
+  bindTeamKitConfig();
+}
+
+function bindTeamKitConfig() {
+  document.querySelectorAll("[data-kit-side]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      syncTeamKitDraftFromForm();
+      teamKitSide = btn.getAttribute("data-kit-side") === "away" ? "away" : "home";
+      rerenderTeamKitConfig();
+    });
+  });
+  document.querySelectorAll("[data-kit-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      teamKitPreviewView = btn.getAttribute("data-kit-view") === "back" ? "back" : "front";
+      rerenderTeamKitConfig();
+    });
+  });
+  $("#teamKitShowCrest")?.addEventListener("change", () => {
+    teamKitShowCrest = Boolean($("#teamKitShowCrest")?.checked);
+    refreshTeamKitPreview();
+  });
+  $("#teamKitPattern")?.addEventListener("change", () => {
+    syncTeamKitDraftFromForm();
+    rerenderTeamKitConfig();
+  });
+  $("#teamKitStripeWidth")?.addEventListener("input", refreshTeamKitPreview);
+  $("#teamKitAdvanced")?.addEventListener("toggle", () => {
+    teamKitAdvancedOpen = Boolean($("#teamKitAdvanced")?.open);
+  });
+  $("#teamKitCollarStyle")?.addEventListener("change", refreshTeamKitPreview);
+  $("#teamKitShoulderOn")?.addEventListener("change", refreshTeamKitPreview);
+  $("#teamKitSideOn")?.addEventListener("change", refreshTeamKitPreview);
+  $("#teamKitShoulderStripesOn")?.addEventListener("change", refreshTeamKitPreview);
+  $("#teamKitShoulderStripeCount")?.addEventListener("change", refreshTeamKitPreview);
+  $("#teamKitPatternScale")?.addEventListener("input", refreshTeamKitPreview);
+  $("#teamKitPatternOpacity")?.addEventListener("input", refreshTeamKitPreview);
+  $("#btnClearTrimAccent")?.addEventListener("click", () => {
+    if ($("#teamKitTrimAccentHex")) $("#teamKitTrimAccentHex").value = "";
+    refreshTeamKitPreview();
+  });
+  ["teamKitSponsorText", "teamKitSponsorLine2", "teamKitSponsorSize", "teamKitSponsorX", "teamKitSponsorY", "teamKitSponsorLogoUrl", "teamKitImageUrl", "teamKitCrestUrl"].forEach((id) => {
+    $(`#${id}`)?.addEventListener("input", refreshTeamKitPreview);
+  });
+  const uploadKitPng = async (file, apply) => {
+    if (!file || typeof TeamKits === "undefined") return;
+    try {
+      syncTeamKitDraftFromForm();
+      const blob = await TeamKits.resizeKitImage(file, 512);
+      const id = await TeamKits.saveKitAsset(blob);
+      apply(id);
+      rerenderTeamKitConfig();
+    } catch (err) {
+      alert(err?.message || "Could not store that PNG.");
+    }
+  };
+  $("#teamKitImageFile")?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    uploadKitPng(file, (id) => {
+      if (!teamKitDraft) teamKitDraft = defaultTeamKitDraft();
+      teamKitDraft[teamKitSide] = TeamKits.normalizeKit({
+        ...teamKitDraft[teamKitSide],
+        imageId: id,
+        imageUrl: "",
+      });
+    });
+  });
+  $("#teamKitSponsorLogoFile")?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    uploadKitPng(file, (id) => {
+      if (!teamKitDraft) teamKitDraft = defaultTeamKitDraft();
+      teamKitDraft[teamKitSide] = TeamKits.normalizeKit({ ...teamKitDraft[teamKitSide], sponsorLogo: id });
+    });
+  });
+  $("#teamKitMakerLogoFile")?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    uploadKitPng(file, (id) => {
+      if (!teamKitDraft) teamKitDraft = defaultTeamKitDraft();
+      teamKitDraft[teamKitSide] = TeamKits.normalizeKit({ ...teamKitDraft[teamKitSide], makerLogo: id });
+    });
+  });
+  $("#teamKitCrestFile")?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    uploadKitPng(file, (id) => {
+      if (!teamKitDraft) teamKitDraft = defaultTeamKitDraft();
+      teamKitDraft[teamKitSide] = TeamKits.normalizeKit({ ...teamKitDraft[teamKitSide], crestLogo: id });
+    });
+  });
+  $("#btnClearKitCrest")?.addEventListener("click", () => {
+    syncTeamKitDraftFromForm();
+    const prev = teamKitDraft?.[teamKitSide]?.crestLogo;
+    if (/^ka_/i.test(prev || "")) TeamKits.removeKitAsset?.(prev);
+    teamKitDraft[teamKitSide] = TeamKits.normalizeKit({ ...teamKitDraft[teamKitSide], crestLogo: "" });
+    rerenderTeamKitConfig();
+  });
+  $("#btnClearKitImage")?.addEventListener("click", () => {
+    syncTeamKitDraftFromForm();
+    const prev = teamKitDraft?.[teamKitSide]?.imageId;
+    if (prev) TeamKits.removeKitAsset?.(prev);
+    teamKitDraft[teamKitSide] = TeamKits.normalizeKit({ ...teamKitDraft[teamKitSide], imageId: "", imageUrl: "" });
+    rerenderTeamKitConfig();
+  });
+  $("#btnClearSponsorLogo")?.addEventListener("click", () => {
+    syncTeamKitDraftFromForm();
+    const prev = teamKitDraft?.[teamKitSide]?.sponsorLogo;
+    if (/^ka_/i.test(prev || "")) TeamKits.removeKitAsset?.(prev);
+    teamKitDraft[teamKitSide] = TeamKits.normalizeKit({ ...teamKitDraft[teamKitSide], sponsorLogo: "" });
+    rerenderTeamKitConfig();
+  });
+  $("#btnClearMakerLogo")?.addEventListener("click", () => {
+    syncTeamKitDraftFromForm();
+    const prev = teamKitDraft?.[teamKitSide]?.makerLogo;
+    if (/^ka_/i.test(prev || "")) TeamKits.removeKitAsset?.(prev);
+    teamKitDraft[teamKitSide] = TeamKits.normalizeKit({ ...teamKitDraft[teamKitSide], makerLogo: "" });
+    rerenderTeamKitConfig();
+  });
+  const syncSleevePair = (value) => {
+    ["teamKitSleeveLeft", "teamKitSleeveRight"].forEach((id) => {
+      if ($(`#${id}`)) $(`#${id}`).value = value;
+      if ($(`#${id}Hex`)) $(`#${id}Hex`).value = value;
+    });
+  };
+  ["teamKitPrimary", "teamKitSecondary", "teamKitPatternColor", "teamKitTrim", "teamKitCuff", "teamKitHem", "teamKitNumber", "teamKitSleeveLeft", "teamKitSleeveRight", "teamKitShoulder", "teamKitSidePanel", "teamKitShoulderStripe", "teamKitSponsorColor", "teamKitTrimAccent"].forEach((id) => {
+    $(`#${id}`)?.addEventListener("input", () => {
+      if ($(`#${id}Hex`)) $(`#${id}Hex`).value = $(`#${id}`).value;
+      if (id === "teamKitSecondary") syncSleevePair($(`#${id}`).value);
+      refreshTeamKitPreview();
+    });
+    $(`#${id}Hex`)?.addEventListener("input", () => {
+      const raw = String($(`#${id}Hex`).value || "").trim();
+      if (id === "teamKitTrimAccent" && !raw) {
+        refreshTeamKitPreview();
+        return;
+      }
+      const hex = typeof TeamKits !== "undefined" ? TeamKits.normalizeHex(raw, $(`#${id}`)?.value) : "";
+      if (/^#?[0-9a-f]{6}$/i.test(raw) || /^#?[0-9a-f]{3}$/i.test(raw)) {
+        if ($(`#${id}`)) $(`#${id}`).value = hex;
+        if (id === "teamKitSecondary") syncSleevePair(hex);
+        refreshTeamKitPreview();
+      }
+    });
+  });
+  $("#btnResetTeamKit")?.addEventListener("click", () => {
+    if (!teamKitDraft) teamKitDraft = defaultTeamKitDraft();
+    const otherSide = teamKitSide === "away" ? "home" : "away";
+    const otherKit = teamKitDraft[otherSide] ? { ...teamKitDraft[otherSide] } : null;
+    teamKitDraft[teamKitSide] = TeamKits.fallbackKit({ colors: teamKitFormTeam().colors }, teamKitSide);
+    if (otherKit) teamKitDraft[otherSide] = otherKit;
+    fillTeamKitForm(teamKitDraft[teamKitSide]);
+  });
+}
+
+function syncKitFallbacksFromTeamColors() {
+  if (!teamKitDraft || typeof TeamKits === "undefined") return;
+  const prevColors = [$("#teamC1")?.dataset.prev || $("#teamC1")?.value, $("#teamC2")?.dataset.prev || $("#teamC2")?.value];
+  const nextTeam = { colors: [$("#teamC1")?.value || "#2de2e6", $("#teamC2")?.value || "#111827"] };
+  for (const side of ["home", "away"]) {
+    if (TeamKits.kitsEqual(teamKitDraft[side], TeamKits.fallbackKit({ colors: prevColors }, side))) {
+      teamKitDraft[side] = TeamKits.fallbackKit(nextTeam, side);
+    }
+  }
+  if ($("#teamC1")) $("#teamC1").dataset.prev = nextTeam.colors[0];
+  if ($("#teamC2")) $("#teamC2").dataset.prev = nextTeam.colors[1];
+  fillTeamKitForm(teamKitDraft[teamKitSide]);
+}
+
 function bindTeams() {
+  bindTeamKitConfig();
+  if ($("#teamC1")) $("#teamC1").dataset.prev = $("#teamC1").value;
+  if ($("#teamC2")) $("#teamC2").dataset.prev = $("#teamC2").value;
+  $("#teamC1")?.addEventListener("input", syncKitFallbacksFromTeamColors);
+  $("#teamC2")?.addEventListener("input", syncKitFallbacksFromTeamColors);
+  $("#teamName")?.addEventListener("input", refreshTeamKitPreview);
+  $("#teamLogo")?.addEventListener("input", () => {
+    const crestToggle = $("#teamKitShowCrest");
+    if (crestToggle) crestToggle.disabled = !$("#teamLogo")?.value?.trim() && !teamKitDraft?.home?.crestLogo && !teamKitDraft?.away?.crestLogo;
+    refreshTeamKitPreview();
+  });
   $("#btnTmTeamFill")?.addEventListener("click", () => fillTeamCoachFromTransfermarkt());
 
   $("#btnNewTeam")?.addEventListener("click", () => {
@@ -21349,6 +21923,9 @@ function bindTeams() {
       $("#teamTmUrlForm").value = "";
       $("#teamTmUrlForm").title = "Paste a Transfermarkt club URL";
     }
+    teamKitSide = "home";
+    teamKitDraft = defaultTeamKitDraft({ colors: [$("#teamC1")?.value || "#2de2e6", $("#teamC2")?.value || "#111827"] });
+    rerenderTeamKitConfig();
   });
 
   $("#btnSaveTeam")?.addEventListener("click", () => {
@@ -21381,6 +21958,10 @@ function bindTeams() {
       logo: $("#teamLogo").value.trim() || undefined,
       stadium: stadium || undefined,
     };
+    syncTeamKitDraftFromForm();
+    const storedKits =
+      typeof TeamKits !== "undefined" ? TeamKits.serializeKits(teamKitDraft, team) : null;
+    team.kits = storedKits;
     if (sortOrder != null) team.sortOrder = sortOrder;
     if (prev?.squadDepth) team.squadDepth = prev.squadDepth;
     if (tmId) {
@@ -21431,6 +22012,10 @@ function bindTeams() {
       }
       $("#teamC1").value = t.colors?.[0] ?? "#2de2e6";
       $("#teamC2").value = t.colors?.[1] ?? "#111827";
+      teamKitSide = "home";
+      teamKitDraft = defaultTeamKitDraft(t);
+      rerenderTeamKitConfig();
+      $("#teamFormCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });
 
@@ -24572,6 +25157,69 @@ function bindPlayerLineupSection() {
 
 const PLAYER_POSITION_COUNT_TAGS = ["GK", "CB", "LB", "RB", "DM", "CM", "AM", "LM", "RM", "LW", "RW", "CF"];
 
+function normalizeAdminSecondaryPositions(raw, primaryRole) {
+  if (typeof SquadDepth?.normalizeSecondaryPositions === "function") {
+    return SquadDepth.normalizeSecondaryPositions(raw, primaryRole);
+  }
+  const source = Array.isArray(raw) ? raw : [];
+  const primary = canonicalPlayingRole(primaryRole);
+  const next = [];
+  for (const item of source) {
+    const tag = canonicalPlayingRole(item);
+    if (!PLAYER_POSITION_COUNT_TAGS.includes(tag)) continue;
+    if (primary && tag === primary) continue;
+    if (primary === "GK") continue;
+    if (tag === "GK" && primary && primary !== "GK") continue;
+    if (!next.includes(tag)) next.push(tag);
+  }
+  return next;
+}
+
+function playerSecondaryRoleFieldsHtml(selected = [], primaryRole = "") {
+  const chosen = new Set(normalizeAdminSecondaryPositions(selected, primaryRole));
+  const primary = canonicalPlayingRole(primaryRole);
+  return PLAYER_POSITION_COUNT_TAGS.map((tag) => {
+    const blocked =
+      (primary && tag === primary) ||
+      primary === "GK" ||
+      (tag === "GK" && primary && primary !== "GK");
+    const on = chosen.has(tag);
+    return `<button type="button" class="player-secondary-role${on ? " is-selected" : ""}${blocked ? " is-blocked" : ""}" data-secondary-role="${esc(tag)}" aria-pressed="${on ? "true" : "false"}"${blocked ? " disabled" : ""}>${esc(tag)}</button>`;
+  }).join("");
+}
+
+function readPlayerSecondaryRolesFromDom() {
+  const selected = $$("#playerSecondaryRoles [data-secondary-role][aria-pressed='true']").map((btn) =>
+    btn.getAttribute("data-secondary-role"),
+  );
+  return normalizeAdminSecondaryPositions(selected, $("#playerRole")?.value || "");
+}
+
+function writePlayerSecondaryRolesToDom(selected, primaryRole) {
+  const host = $("#playerSecondaryRoles");
+  if (!host) return;
+  const role = primaryRole ?? $("#playerRole")?.value ?? "";
+  host.innerHTML = playerSecondaryRoleFieldsHtml(selected, role);
+}
+
+function bindPlayerSecondaryRoles() {
+  const host = $("#playerSecondaryRoles");
+  if (!host || host.dataset.bound === "1") return;
+  host.dataset.bound = "1";
+  host.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-secondary-role]");
+    if (!btn || btn.disabled) return;
+    const on = btn.getAttribute("aria-pressed") !== "true";
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.classList.toggle("is-selected", on);
+    refreshPlayerFormFieldHints();
+  });
+}
+
+function syncPlayerSecondaryRolesToPrimary() {
+  writePlayerSecondaryRolesToDom(readPlayerSecondaryRolesFromDom(), $("#playerRole")?.value || "");
+}
+
 function playerPositionCountFieldsHtml(counts = {}) {
   const normalized =
     typeof SquadDepth?.normalizePositionCounts === "function"
@@ -24631,6 +25279,7 @@ function capturePlayerFormDraft() {
     pos: $("#playerPos")?.value || "",
     posTouched: $("#playerPos")?.dataset.touched || "",
     role: $("#playerRole")?.value || "",
+    secondaryRoles: readPlayerSecondaryRolesFromDom(),
     nat: $("#playerNat")?.value || "",
     flag: $("#playerFlag")?.value || "",
     flagAuto: $("#playerFlag")?.dataset.auto || "",
@@ -24650,6 +25299,7 @@ function playerFormIsDirty() {
       d.captain ||
       d.pos ||
       d.role.trim() ||
+      (d.secondaryRoles || []).length ||
       d.nat.trim() ||
       d.flag.trim() ||
       d.ig.trim() ||
@@ -24688,6 +25338,7 @@ function restorePlayerFormDraft() {
     pos.dataset.touched = d.posTouched || (d.pos ? "1" : "");
   }
   if ($("#playerRole")) $("#playerRole").value = d.role;
+  writePlayerSecondaryRolesToDom(d.secondaryRoles || [], d.role);
   if ($("#playerNat")) $("#playerNat").value = d.nat;
   const flag = $("#playerFlag");
   if (flag) {
@@ -24726,6 +25377,7 @@ function resetPlayerAdminFormToAdd() {
     pos.dataset.touched = "";
   }
   if ($("#playerRole")) $("#playerRole").value = "";
+  writePlayerSecondaryRolesToDom([], "");
   if ($("#playerNat")) $("#playerNat").value = "";
   const flagEl = $("#playerFlag");
   if (flagEl) {
@@ -24769,6 +25421,7 @@ function loadPlayerIntoAdminForm(p, { scroll = true } = {}) {
     : "";
   $("#playerPos").dataset.touched = $("#playerPos").value ? "1" : "";
   $("#playerRole").value = p.role ?? "";
+  writePlayerSecondaryRolesToDom(p.secondaryRoles || p.secondaryPositions || [], p.role);
   writePlayerPositionCountsToDom(p.positionCounts || {});
   $("#playerNat").value = p.nationality ?? "";
   if ($("#playerClub")) $("#playerClub").value = p.club ?? "";
@@ -24896,6 +25549,7 @@ function applyPlayingRoleToPosition() {
   if (canonical && canonical !== roleInput.value.trim()) roleInput.value = canonical;
   const mapped = posForPlayingRole(canonical);
   if (mapped && pos.dataset.touched !== "1") pos.value = mapped;
+  syncPlayerSecondaryRolesToPrimary();
   refreshPlayerFormFieldHints();
 }
 
@@ -25164,8 +25818,14 @@ function bulkPosEnsureState(teamId) {
   }
 }
 
+function bulkPosFormationChoices() {
+  const current = String(bulkPosEntryFormation || "").trim();
+  if (current && !FORMATION_PRESETS.includes(current)) return [...FORMATION_PRESETS, current];
+  return FORMATION_PRESETS;
+}
+
 function bulkPosApplyFormation(formation) {
-  const next = FORMATION_PRESETS.includes(formation) ? formation : "4-3-3";
+  const next = String(formation || "").trim() || "4-3-3";
   const tags = bulkPosFormationTags(next);
   const prev = Array.isArray(bulkPosEntrySlots) ? bulkPosEntrySlots : [];
   bulkPosEntryFormation = next;
@@ -25263,8 +25923,13 @@ function bulkPosPitchHtml(teamId) {
             : "Select";
           const selected = slotIndex === bulkPosEntrySelected ? " is-selected" : "";
           const filled = player ? " is-filled" : "";
+          const team = state().teams.find((t) => t.id === teamId);
+          const kitHtml =
+            player && typeof TeamKits !== "undefined"
+              ? `<span class="bulk-pos-slot__kit">${TeamKits.renderSvg({ team, side: "home", number: player.number, name: typeof TeamKits.playerKitName === "function" ? TeamKits.playerKitName(player.name) : label, view: typeof TeamKits.publicView === "function" ? TeamKits.publicView(team) : "front", size: 30, title: label })}</span>`
+              : `<span class="bulk-pos-slot__tag">${esc(slot.tag || "—")}</span>`;
           return `<button type="button" class="bulk-pos-slot${selected}${filled}" data-bulk-slot="${slotIndex}" style="left:${pos.left.toFixed(1)}%;top:${pos.top.toFixed(1)}%">
-            <span class="bulk-pos-slot__tag">${esc(slot.tag || "—")}</span>
+            ${kitHtml}
             <span class="bulk-pos-slot__name">${esc(label)}</span>
             <span class="bulk-pos-slot__count">${player ? `${current}→${Math.min(999, current + 1)}` : "—"}</span>
           </button>`;
@@ -25274,6 +25939,246 @@ function bulkPosPitchHtml(teamId) {
     .join("");
   const markings = typeof pitchMarkingsSvg === "function" ? pitchMarkingsSvg() : "";
   return `<div class="bulk-pos-pitch-wrap"><div class="pitch bulk-pos-pitch">${markings}<div class="pitch-players">${tokens}</div></div></div>`;
+}
+
+function bulkPosProcessedEventIds(teamId) {
+  const team = state().teams.find((t) => t.id === teamId);
+  const raw = Array.isArray(team?.ssPosEventIds) ? team.ssPosEventIds : [];
+  return [...new Set(raw.map((id) => String(id || "").trim()).filter((id) => /^\d{4,}$/.test(id)))];
+}
+
+function bulkPosMatchAlreadyProcessed(teamId, eventId) {
+  const id = String(eventId || "").trim();
+  return Boolean(id) && bulkPosProcessedEventIds(teamId).includes(id);
+}
+
+function bulkPosWriteProcessedEventIds(teamId, ids) {
+  const team = state().teams.find((t) => t.id === teamId);
+  if (!team) return;
+  const next = [...new Set((ids || []).map((id) => String(id || "").trim()).filter((id) => /^\d{4,}$/.test(id)))];
+  const updated = { ...team, ssPosEventIds: next };
+  FCDataStore.upsertTeam(updated);
+}
+
+function bulkPosFriendlyFetchError(err) {
+  const message = String(err?.message || err || "SofaScore import failed");
+  if (/403|blocked|forbidden/i.test(message)) return "SofaScore blocked this request (403). Wait and try again.";
+  if (/429|rate-limit/i.test(message)) return "SofaScore rate-limited this request (429). Wait and try again.";
+  if (/502|proxy failed/i.test(message)) return "SofaScore proxy failed (502). Restart serve.bat and try again.";
+  if (/network|failed to fetch|cannot reach|timed out/i.test(message)) return "Network failure while contacting SofaScore. Check the local server and try again.";
+  if (/no starting XI|not confirmed|unavailable/i.test(message)) return message;
+  return message;
+}
+
+function bulkPosTrustedPlacement(confidence) {
+  return confidence === "source-formation-position" || confidence === "lineup-order";
+}
+
+function bulkPosSyncImportReview(teamId) {
+  if (!bulkPosImportSides || !bulkPosImportSide) return;
+  const side = bulkPosImportSides[bulkPosImportSide];
+  const review = [];
+  const used = new Set();
+  (bulkPosEntrySlots || []).forEach((slot, i) => {
+    const source = side?.players?.[i] || null;
+    const playerId = String(slot?.playerId || "");
+    if (!playerId) {
+      review.push({
+        slot: i + 1,
+        tag: slot?.tag || "—",
+        message: source ? `Unmatched: ${source.name || "Unknown player"}` : "Missing starter",
+      });
+      return;
+    }
+    if (used.has(playerId)) {
+      review.push({
+        slot: i + 1,
+        tag: slot?.tag || "—",
+        message: `Duplicate match: ${source?.name || "player"}`,
+      });
+      return;
+    }
+    used.add(playerId);
+  });
+  if (side && !bulkPosTrustedPlacement(side.placementConfidence)) {
+    review.unshift({
+      slot: 0,
+      tag: "—",
+      message: side.placementNote || "Position review: lineup placement is not fully confirmed",
+    });
+  }
+  bulkPosImportReview = review;
+}
+
+function bulkPosDetectImportSide(team, match) {
+  const name = String(team?.name || "").trim();
+  if (!name || !match) return "";
+  const matchName = (a, b) =>
+    typeof SofaScoreSync !== "undefined" && SofaScoreSync.namesLooselyMatch
+      ? SofaScoreSync.namesLooselyMatch(a, b)
+      : String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  const home = matchName(name, match.homeName);
+  const away = matchName(name, match.awayName);
+  if (home && !away) return "home";
+  if (away && !home) return "away";
+  return "";
+}
+
+function bulkPosApplyImportedSide(teamId, sideKey) {
+  const side = bulkPosImportSides?.[sideKey];
+  if (!side) return;
+  const formation = String(side.formation || "").trim() || bulkPosEntryFormation || "4-3-3";
+  const tags = bulkPosFormationTags(formation);
+  const review = [];
+  const used = new Set();
+  bulkPosEntryFormation = formation;
+  bulkPosEntrySlots = tags.map((tag, i) => {
+    const source = side.players?.[i] || null;
+    let playerId = "";
+    let flag = "";
+    if (!source) {
+      flag = "Missing starter";
+    } else {
+      const hit = findRosterForTmPlayer(teamId, {
+        playerId: source.playerId,
+        sofascorePlayerId: source.playerId,
+        name: source.name,
+        number: source.number,
+        nationality: source.nationality,
+      });
+      if (!hit) {
+        flag = `Unmatched: ${source.name || "Unknown player"}`;
+      } else if (hit._ambiguous || hit._matchConfidence === "name-number-conflict") {
+        flag = `Ambiguous match: ${source.name}`;
+      } else if (used.has(hit.id)) {
+        flag = `Duplicate match: ${source.name}`;
+      } else {
+        playerId = hit.id;
+        used.add(hit.id);
+      }
+    }
+    if (flag) review.push({ slot: i + 1, tag, message: flag });
+    return { tag, playerId };
+  });
+  bulkPosImportSide = sideKey;
+  bulkPosImportReview = review;
+  if (!bulkPosTrustedPlacement(side.placementConfidence)) {
+    bulkPosImportReview = [
+      {
+        slot: 0,
+        tag: "—",
+        message: side.placementNote || "Position review: lineup placement is not fully confirmed",
+      },
+      ...bulkPosImportReview,
+    ];
+  }
+  bulkPosEntrySelected = 0;
+}
+
+function bulkPosImportPanelHtml(teamId) {
+  const match = bulkPosImportMatch;
+  const duplicate = bulkPosMatchAlreadyProcessed(teamId, bulkPosImportEventId);
+  const review = bulkPosImportReview.length
+    ? `<ul class="bulk-pos-import__review">${bulkPosImportReview
+        .map((row) =>
+          row.slot
+            ? `<li>Slot ${row.slot} · ${esc(row.tag)} — ${esc(row.message)}</li>`
+            : `<li>${esc(row.message)}</li>`,
+        )
+        .join("")}</ul>`
+    : bulkPosImportSides
+      ? `<p class="admin-muted mb-0">All fetched starters matched. Review the pitch before saving.</p>`
+      : "";
+  const sidePicker = match
+    ? `<div class="bulk-pos-import__sides" role="group" aria-label="SofaScore team side">
+        <button type="button" class="mw-btn-ghost${bulkPosImportSide === "home" ? " is-active" : ""}" data-bulk-ss-side="home">Home · ${esc(match.homeName)}</button>
+        <button type="button" class="mw-btn-ghost${bulkPosImportSide === "away" ? " is-active" : ""}" data-bulk-ss-side="away">Away · ${esc(match.awayName)}</button>
+      </div>`
+    : "";
+  return `<div class="bulk-pos-import">
+    <div class="bulk-pos-import__row">
+      <div class="mw-field mb-0">
+        <label for="bulkPosSsMatch">SofaScore match ID or URL</label>
+        <input id="bulkPosSsMatch" class="mw-input" value="${esc(bulkPosImportInput)}" placeholder="Match ID or https://www.sofascore.com/..." spellcheck="false" autocomplete="off" />
+      </div>
+      <button type="button" class="mw-btn-primary" id="btnBulkPosSsFetch"${bulkPosImportBusy ? " disabled" : ""}>${bulkPosImportBusy ? "Fetching…" : "Fetch lineup"}</button>
+    </div>
+    ${bulkPosImportError ? `<p class="bulk-pos-import__error">${esc(bulkPosImportError)}</p>` : ""}
+    ${
+      match
+        ? `<p class="bulk-pos-import__match">${esc(match.homeName)} vs ${esc(match.awayName)} · ${match.confirmed ? "Confirmed lineup" : "Lineup not confirmed"} · Home ${esc(bulkPosImportSides?.home?.formation || "—")} · Away ${esc(bulkPosImportSides?.away?.formation || "—")}</p>`
+        : `<p class="admin-muted mb-0">Fetch a confirmed starting XI for the selected club. You can correct formation, players, and positions before saving.</p>`
+    }
+    ${sidePicker}
+    ${duplicate ? `<p class="bulk-pos-import__error">This SofaScore match is already counted for this team.</p>` : ""}
+    ${review}
+  </div>`;
+}
+
+async function fetchBulkPosSofaScoreLineup() {
+  const teamId = playerTeamFilter;
+  const team = state().teams.find((t) => t.id === teamId);
+  bulkPosImportInput = String($("#bulkPosSsMatch")?.value || bulkPosImportInput || "").trim();
+  bulkPosImportError = "";
+  if (!teamId || !team) {
+    bulkPosImportError = "Choose a team first.";
+    refreshBulkPosPanel();
+    return;
+  }
+  if (typeof SofaScoreSync === "undefined") {
+    bulkPosImportError = "SofaScore sync module failed to load.";
+    refreshBulkPosPanel();
+    return;
+  }
+  if (!SofaScoreSync.isLocalProxyHost?.()) {
+    bulkPosImportError = "Run serve.bat locally — SofaScore import needs the local server proxy.";
+    refreshBulkPosPanel();
+    return;
+  }
+  const described = SofaScoreSync.describeEventIdInput?.(bulkPosImportInput) || { ok: false };
+  if (!described.ok || !described.eventId) {
+    bulkPosImportError = described.message || "Paste a SofaScore match ID or full match URL.";
+    refreshBulkPosPanel();
+    return;
+  }
+  bulkPosImportBusy = true;
+  refreshBulkPosPanel();
+  try {
+    const [match, parsed] = await Promise.all([
+      SofaScoreSync.fetchEventSummary(described.eventId),
+      SofaScoreSync.fetchBulkPositionLineups(described.eventId),
+    ]);
+    if (!parsed.confirmed) {
+      throw new Error("SofaScore lineup is not confirmed yet.");
+    }
+    if ((parsed.home.players || []).length < 11 || (parsed.away.players || []).length < 11) {
+      throw new Error("SofaScore starting lineup is unavailable or incomplete.");
+    }
+    bulkPosImportMatch = {
+      eventId: described.eventId,
+      homeName: match.homeName,
+      awayName: match.awayName,
+      confirmed: Boolean(parsed.confirmed),
+    };
+    bulkPosImportSides = { home: parsed.home, away: parsed.away };
+    bulkPosImportEventId = described.eventId;
+    const detected = bulkPosDetectImportSide(team, bulkPosImportMatch);
+    if (detected) bulkPosApplyImportedSide(teamId, detected);
+    else {
+      bulkPosImportSide = "";
+      bulkPosImportReview = [{ slot: 0, tag: "—", message: "Select Home or Away for the current club." }];
+    }
+  } catch (err) {
+    bulkPosImportMatch = null;
+    bulkPosImportSides = null;
+    bulkPosImportSide = "";
+    bulkPosImportEventId = "";
+    bulkPosImportReview = [];
+    bulkPosImportError = bulkPosFriendlyFetchError(err);
+  } finally {
+    bulkPosImportBusy = false;
+    refreshBulkPosPanel();
+  }
 }
 
 function bulkPositionEntryPanelHtml(teamId) {
@@ -25314,14 +26219,19 @@ function bulkPositionEntryPanelHtml(teamId) {
     <div class="bulk-pos-panel__head">
       <div>
         <h3 class="bulk-pos-panel__title">Bulk Position Entry</h3>
-        <p class="admin-muted mb-0">Pick a formation, assign 11 squad players, then save +1 to each assigned position count. Existing counts are kept and increased.</p>
+        <p class="admin-muted mb-0">Pick a formation, assign 11 squad players, then save +1 to each assigned position count. Existing counts are kept and increased. SofaScore import fills the same review slots before saving.</p>
       </div>
       <button type="button" class="mw-btn-ghost players-auto-btn" id="btnBulkPosClose">Close</button>
     </div>
+    <div class="bulk-pos-mode" role="group" aria-label="Bulk position entry mode">
+      <button type="button" class="mw-btn-ghost${bulkPosEntryMode === "manual" ? " is-active" : ""}" data-bulk-pos-mode="manual">Manual</button>
+      <button type="button" class="mw-btn-ghost${bulkPosEntryMode === "sofascore" ? " is-active" : ""}" data-bulk-pos-mode="sofascore">SofaScore Import</button>
+    </div>
+    ${bulkPosEntryMode === "sofascore" ? bulkPosImportPanelHtml(teamId) : ""}
     <div class="bulk-pos-panel__controls">
       <div class="mw-field mb-0">
         <label for="bulkPosFormation">Formation</label>
-        <select id="bulkPosFormation" class="mw-select">${FORMATION_PRESETS.map(
+        <select id="bulkPosFormation" class="mw-select">${bulkPosFormationChoices().map(
           (f) => `<option value="${esc(f)}"${f === bulkPosEntryFormation ? " selected" : ""}>${esc(f)}</option>`,
         ).join("")}</select>
       </div>
@@ -25353,7 +26263,7 @@ function bulkPositionEntryPanelHtml(teamId) {
       ${preview}
     </div>
     <div class="bulk-pos-actions">
-      <button type="button" class="mw-btn-primary" id="btnBulkPosSave"${assigned.length && !bulkPosEntrySaveBusy ? "" : " disabled"}>Save Position Counts</button>
+      <button type="button" class="mw-btn-primary" id="btnBulkPosSave"${assigned.length && !bulkPosEntrySaveBusy && !(bulkPosEntryMode === "sofascore" && bulkPosMatchAlreadyProcessed(teamId, bulkPosImportEventId)) ? "" : " disabled"}>Save Position Counts</button>
       <button type="button" class="mw-btn-ghost" id="btnBulkPosUndo"${canUndo && !bulkPosEntrySaveBusy ? "" : " disabled"}>Undo Last Entry</button>
     </div>
   </section>`;
@@ -25385,6 +26295,21 @@ async function saveBulkPositionCounts() {
   const preview = assigned
     .map((row) => `${stripCaptainSuffix(row.player.name)} · ${row.tag} ${row.current} → ${row.next}`)
     .join("\n");
+  const importEventId = bulkPosEntryMode === "sofascore" ? String(bulkPosImportEventId || "") : "";
+  if (bulkPosEntryMode === "sofascore" && (!importEventId || !bulkPosImportSide)) {
+    alert("Fetch a SofaScore lineup and choose Home or Away before saving.");
+    return;
+  }
+  if (importEventId && bulkPosMatchAlreadyProcessed(teamId, importEventId)) {
+    alert("This SofaScore match is already counted for this team.");
+    return;
+  }
+  if (bulkPosEntryMode === "sofascore" && bulkPosImportReview.length) {
+    const proceed = confirm(
+      `Some imported players or positions need review.\n\n${bulkPosImportReview.map((row) => row.message).join("\n")}\n\nContinue to the save confirmation?`,
+    );
+    if (!proceed) return;
+  }
   bulkPosEntrySaveBusy = true;
   const saveBtn = $("#btnBulkPosSave");
   if (saveBtn) saveBtn.disabled = true;
@@ -25413,7 +26338,18 @@ async function saveBulkPositionCounts() {
     if (!persisted?.ok) {
       alert("Position counts changed on this screen, but the browser could not save them. A refresh may lose this entry.");
     }
-    writeBulkPosUndo({ teamId, previous, savedAt: Date.now() });
+    if (importEventId) {
+      bulkPosWriteProcessedEventIds(teamId, [...bulkPosProcessedEventIds(teamId), importEventId]);
+    }
+    if (typeof FCDataStore.flushPersist === "function") await FCDataStore.flushPersist();
+    writeBulkPosUndo({ teamId, previous, savedAt: Date.now(), ssEventId: importEventId || "" });
+    if (importEventId) {
+      bulkPosImportEventId = "";
+      bulkPosImportMatch = null;
+      bulkPosImportSides = null;
+      bulkPosImportSide = "";
+      bulkPosImportReview = [];
+    }
     if (playerFormDraft?.editId && previous[playerFormDraft.editId]) {
       const live = state().players.find((p) => p.id === playerFormDraft.editId);
       if (live) playerFormDraft.positionCounts = bulkPosNormalizeCounts(live.positionCounts);
@@ -25446,6 +26382,13 @@ async function undoBulkPositionCounts() {
     if (playerFormDraft?.editId && undo.previous?.[playerFormDraft.editId]) {
       playerFormDraft.positionCounts = bulkPosNormalizeCounts(undo.previous[playerFormDraft.editId]);
     }
+    if (undo.ssEventId) {
+      bulkPosWriteProcessedEventIds(
+        teamId,
+        bulkPosProcessedEventIds(teamId).filter((id) => id !== String(undo.ssEventId)),
+      );
+    }
+    if (typeof FCDataStore.flushPersist === "function") await FCDataStore.flushPersist();
     writeBulkPosUndo(null);
     toast("Last bulk position entry undone");
     bulkPosEntrySaveBusy = false;
@@ -25464,6 +26407,7 @@ function bindBulkPosPanelControls() {
   });
   $("#bulkPosFormation")?.addEventListener("change", (e) => {
     bulkPosApplyFormation(e.target.value);
+    if (bulkPosEntryMode === "sofascore") bulkPosSyncImportReview(playerTeamFilter);
     refreshBulkPosPanel();
   });
   $$("[data-bulk-slot]").forEach((btn) => {
@@ -25483,6 +26427,7 @@ function bindBulkPosPanelControls() {
     }
     bulkPosEntrySlots[idx].playerId = nextId;
     bulkPosEntrySelected = idx;
+    if (bulkPosEntryMode === "sofascore") bulkPosSyncImportReview(playerTeamFilter);
     refreshBulkPosPanel();
   };
   const applySlotTag = (slotIndex, tag) => {
@@ -25492,6 +26437,7 @@ function bindBulkPosPanelControls() {
     if (!PLAYER_POSITION_COUNT_TAGS.includes(next)) return;
     bulkPosEntrySlots[idx].tag = next;
     bulkPosEntrySelected = idx;
+    if (bulkPosEntryMode === "sofascore") bulkPosSyncImportReview(playerTeamFilter);
     refreshBulkPosPanel();
   };
   $$("[data-bulk-slot-player]").forEach((sel) => {
@@ -25511,6 +26457,25 @@ function bindBulkPosPanelControls() {
   });
   $("#btnBulkPosUndo")?.addEventListener("click", () => {
     undoBulkPositionCounts();
+  });
+  $$("[data-bulk-pos-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      bulkPosEntryMode = btn.getAttribute("data-bulk-pos-mode") === "sofascore" ? "sofascore" : "manual";
+      refreshBulkPosPanel();
+    });
+  });
+  $("#btnBulkPosSsFetch")?.addEventListener("click", () => {
+    fetchBulkPosSofaScoreLineup();
+  });
+  $("#bulkPosSsMatch")?.addEventListener("input", (e) => {
+    bulkPosImportInput = String(e.target.value || "");
+  });
+  $$("[data-bulk-ss-side]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const side = btn.getAttribute("data-bulk-ss-side") === "away" ? "away" : "home";
+      bulkPosApplyImportedSide(playerTeamFilter, side);
+      refreshBulkPosPanel();
+    });
   });
 }
 
@@ -25841,6 +26806,7 @@ function bindPlayers() {
 
   restorePlayerFormDraft();
   bindPlayerPositionCounts();
+  bindPlayerSecondaryRoles();
   bindPlayerLineupSection();
   syncPlayerJerseyPick();
   const restoredEditId = $("#playerEditId")?.value;
@@ -25870,7 +26836,10 @@ function bindPlayers() {
   });
   $("#playerRole")?.addEventListener("change", () => applyPlayingRoleToPosition());
   $("#playerRole")?.addEventListener("blur", () => applyPlayingRoleToPosition());
-  $("#playerRole")?.addEventListener("input", () => refreshPlayerFormFieldHints());
+  $("#playerRole")?.addEventListener("input", () => {
+    syncPlayerSecondaryRolesToPrimary();
+    refreshPlayerFormFieldHints();
+  });
 
   $("#btnSavePlayer")?.addEventListener("click", async () => {
     const teamId = $("#playerTeam").value;
@@ -25915,6 +26884,7 @@ function bindPlayers() {
       sortOrder,
       captain: isCaptain,
       positionCounts: readPlayerPositionCountsFromDom(),
+      secondaryRoles: readPlayerSecondaryRolesFromDom(),
     };
     if (number != null) playerPayload.number = number;
     else playerPayload.number = null;

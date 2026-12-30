@@ -5130,6 +5130,41 @@ function formatPlayerJerseyNumber(value, empty = "—") {
   return Number.isFinite(n) && n > 0 ? String(Math.trunc(n)) : empty;
 }
 
+function playerTeamRecord(p, team) {
+  return team || teamById.get(p?.teamId) || null;
+}
+
+function playerJerseyHtml(p, team, { side = "home", size = 36, className = "", decorative = false, detail = "full" } = {}) {
+  if (typeof TeamKits === "undefined" || typeof TeamKits.renderSvg !== "function") {
+    return `<span class="squad-card__num">${escapeHtml(formatPlayerJerseyNumber(p?.number))}</span>`;
+  }
+  const club = playerTeamRecord(p, team);
+  const number = formatPlayerJerseyNumber(p?.number);
+  const view = typeof TeamKits.publicView === "function" ? TeamKits.publicView(club) : "front";
+  const name =
+    typeof TeamKits.playerKitName === "function"
+      ? TeamKits.playerKitName(p?.name)
+      : stripCaptainSuffix(p?.name);
+  const svg = TeamKits.renderSvg({
+    team: club,
+    side,
+    number,
+    name,
+    view,
+    size,
+    className,
+    detail,
+    title:
+      view === "back"
+        ? `${name || "Player"} ${number === "—" ? "" : number}`.trim()
+        : number === "—"
+          ? "Shirt number unavailable"
+          : `Shirt ${number}`,
+  });
+  if (decorative) return svg;
+  return svg;
+}
+
 /** Roster names may include " (C)" manually; lineup UI uses a separate captain flag. */
 function stripCaptainSuffix(name) {
   return String(name ?? "").replace(/\s*\(C\)\s*$/i, "").trim();
@@ -5255,7 +5290,9 @@ function setupModalSheet() {
   });
   dlg.addEventListener("close", () => {
     dlg.style.removeProperty("transform");
-    dlg.classList.remove("fc-modal--dragging", "fc-modal--lineup", "fc-modal--profile");
+    if (!dlg.open) {
+      dlg.classList.remove("fc-modal--dragging", "fc-modal--lineup", "fc-modal--profile");
+    }
     unlockPageScroll();
   });
 
@@ -6293,45 +6330,123 @@ function playerNormalizedPositionCounts(p) {
 
 function playerPrimaryRoleTag(p) {
   const role = String(p?.role ?? "").trim().toUpperCase();
+  if (role === "ST") return "CF";
+  if (role === "CDM") return "DM";
+  if (role === "CAM") return "AM";
   if (role) return role;
   const pos = String(p?.pos ?? "").trim().toUpperCase();
   return pos || "";
 }
 
+function playerAssignedSecondaryPositions(p) {
+  const raw = p?.secondaryRoles || p?.secondaryPositions || [];
+  if (typeof SquadDepth !== "undefined" && typeof SquadDepth.normalizeSecondaryPositions === "function") {
+    return SquadDepth.normalizeSecondaryPositions(raw, playerPrimaryRoleTag(p));
+  }
+  const role = playerPrimaryRoleTag(p);
+  const next = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const tag = String(item ?? "").trim().toUpperCase();
+    if (!tag || tag === role || next.includes(tag)) continue;
+    if (role === "GK" || (tag === "GK" && role && role !== "GK")) continue;
+    next.push(tag);
+  }
+  return next;
+}
+
 function playerPrimarySecondaryPositions(p) {
   const role = playerPrimaryRoleTag(p);
   if (!role) return null;
-  const secondary = [];
-  const add = (tag) => {
-    const next = String(tag ?? "").trim().toUpperCase();
-    if (next && next !== role && !secondary.includes(next)) secondary.push(next);
-  };
-  for (const item of p?.secondaryRoles || p?.secondaryPositions || []) add(item);
-  const counts = playerNormalizedPositionCounts(p);
-  Object.keys(counts)
-    .sort((a, b) => Number(counts[b]) - Number(counts[a]) || a.localeCompare(b))
-    .forEach(add);
+  const secondary = playerAssignedSecondaryPositions(p);
   return { primaryTag: role, otherTags: secondary, allTags: [role, ...secondary] };
 }
 
+const PITCH_ASPECT = 105 / 68;
+
+function pitchBadgeDistance(a, b) {
+  const dx = a.left - b.left;
+  const dy = (a.top - b.top) * PITCH_ASPECT;
+  return Math.hypot(dx, dy);
+}
+
+function pitchBadgeCollides(left, top, placed, minDist = 18) {
+  return placed.some((spot) => pitchBadgeDistance({ left, top }, spot) < minDist);
+}
+
+function clampPitchCoord(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function placePitchBadge(tag, primaryTag, placed, minDist = 18) {
+  const [originLeft, originTop] = lineupTagPitchSpot(tag);
+  const candidates = [[0, 0]];
+  for (const dist of [5, 8, 12, 16, 20]) {
+    candidates.push(
+      [dist, 0],
+      [-dist, 0],
+      [0, dist],
+      [0, -dist],
+      [dist, dist * 0.7],
+      [-dist, dist * 0.7],
+      [dist, -dist * 0.7],
+      [-dist, -dist * 0.7],
+    );
+  }
+  for (const [dx, dy] of candidates) {
+    const nextLeft = clampPitchCoord(originLeft + dx, 14, 86);
+    const nextTop = clampPitchCoord(originTop + dy, 12, 88);
+    if (!pitchBadgeCollides(nextLeft, nextTop, placed, minDist)) {
+      return { tag, left: nextLeft, top: nextTop, isPrimary: tag === primaryTag };
+    }
+  }
+  for (let top = 14; top <= 86; top += 6) {
+    for (let left = 16; left <= 84; left += 6) {
+      if (!pitchBadgeCollides(left, top, placed, minDist)) {
+        return { tag, left, top, isPrimary: tag === primaryTag };
+      }
+    }
+  }
+  return { tag, left: originLeft, top: originTop, isPrimary: tag === primaryTag };
+}
+
 function renderPlayerPositionPitch(tags, primaryTag) {
-  const badges = (tags ?? [])
-    .filter(Boolean)
-    .map((tag) => {
-      const [left, top] = lineupTagPitchSpot(tag);
-      const isPrimary = tag === primaryTag;
-      return `<span class="squad-pos-map__badge${isPrimary ? " is-primary" : ""}" style="left:${left}%;top:${top}%" title="${escapeHtml(lineupTagDisplayName(tag))}">${escapeHtml(lineupTagPitchLabel(tag))}</span>`;
-    })
+  const unique = [];
+  for (const tag of tags ?? []) {
+    const next = String(tag ?? "").trim().toUpperCase();
+    if (next && !unique.includes(next)) unique.push(next);
+  }
+  const ordered = [
+    ...unique.filter((tag) => tag === primaryTag),
+    ...unique.filter((tag) => tag !== primaryTag),
+  ];
+  const placed = [];
+  for (const tag of ordered) placed.push(placePitchBadge(tag, primaryTag, placed));
+  const badges = placed
+    .map(
+      (spot) =>
+        `<span class="squad-pos-map__badge${spot.isPrimary ? " is-primary" : ""}" style="left:${spot.left}%;top:${spot.top}%" title="${escapeHtml(lineupTagDisplayName(spot.tag))}">${escapeHtml(lineupTagPitchLabel(spot.tag))}</span>`,
+    )
     .join("");
   return `<div class="squad-pos-map" aria-hidden="true">
     <div class="squad-pos-map__pitch">
       <span class="squad-pos-map__box squad-pos-map__box--top"></span>
       <span class="squad-pos-map__box squad-pos-map__box--bottom"></span>
+      <span class="squad-pos-map__six squad-pos-map__six--top"></span>
+      <span class="squad-pos-map__six squad-pos-map__six--bottom"></span>
+      <span class="squad-pos-map__spot squad-pos-map__spot--top"></span>
+      <span class="squad-pos-map__spot squad-pos-map__spot--bottom"></span>
       <span class="squad-pos-map__circle"></span>
+      <span class="squad-pos-map__spot squad-pos-map__spot--center"></span>
       <span class="squad-pos-map__halfway"></span>
       ${badges}
     </div>
   </div>`;
+}
+
+function renderPlayerPositionBadge(tag, kind = "secondary") {
+  const label = lineupTagPitchLabel(tag);
+  const name = lineupTagDisplayName(tag);
+  return `<span class="squad-pos-badge squad-pos-badge--${kind}" title="${escapeHtml(name)}">${escapeHtml(label)}</span>`;
 }
 
 function renderPlayerPositionCountBars(p, { compact = false } = {}) {
@@ -6342,7 +6457,7 @@ function renderPlayerPositionCountBars(p, { compact = false } = {}) {
     .sort((a, b) => Number(b[1]) - Number(a[1]) || String(a[0]).localeCompare(String(b[0])));
   const total = entries.reduce((sum, [, n]) => sum + Number(n), 0);
   if (!entries.length) {
-    return `<div class="squad-profile-pos-counts">
+    return `<div class="squad-profile-pos-counts${compact ? " squad-profile-pos-counts--compact" : ""}">
       <p class="squad-profile-pos-trail__label">Position counts</p>
       <p class="squad-profile-pos-empty">No position counts recorded yet.</p>
     </div>`;
@@ -6351,7 +6466,7 @@ function renderPlayerPositionCountBars(p, { compact = false } = {}) {
   return `<div class="squad-profile-pos-counts${compact ? " squad-profile-pos-counts--compact" : ""}">
     <div class="squad-profile-pos-counts__head">
       <p class="squad-profile-pos-trail__label">Position counts</p>
-      <p class="squad-profile-pos-counts__total">${escapeHtml(String(total))} recorded</p>
+      <p class="squad-profile-pos-counts__total"><span class="squad-profile-pos-counts__total-n">${escapeHtml(String(total))}</span> recorded</p>
     </div>
     <ul class="squad-pos-bars" aria-label="Recorded position counts">
       ${entries
@@ -6359,7 +6474,7 @@ function renderPlayerPositionCountBars(p, { compact = false } = {}) {
           const pct = Math.max(8, Math.round((Number(n) / max) * 100));
           const isPrimary = tag === primaryTag;
           return `<li class="squad-pos-bar${isPrimary ? " is-primary" : ""}">
-            <span class="squad-pos-bar__tag">${escapeHtml(tag)}</span>
+            <span class="squad-pos-bar__tag">${escapeHtml(lineupTagPitchLabel(tag))}</span>
             <span class="squad-pos-bar__track" aria-hidden="true"><span class="squad-pos-bar__fill" style="width:${pct}%"></span></span>
             <span class="squad-pos-bar__n">${escapeHtml(String(n))}</span>
           </li>`;
@@ -6373,19 +6488,56 @@ function renderPlayerPositionLog(p, leagueId, { compact = false } = {}) {
   const breakdown = playerPrimarySecondaryPositions(p);
   if (!breakdown) return renderPlayerPositionCountBars(p, { compact });
   const { primaryTag, otherTags, allTags } = breakdown;
+
+  if (compact) {
+    const secondaryHtml = otherTags.length
+      ? `<div class="squad-pos-assign">
+          <p class="squad-pos-assign__label">Secondary</p>
+          <ul class="squad-pos-assign__list">
+            ${otherTags
+              .map(
+                (tag) => `<li class="squad-pos-assign__item">
+                  ${renderPlayerPositionBadge(tag, "secondary")}
+                  <span class="squad-pos-assign__name">${escapeHtml(lineupTagDisplayName(tag))}</span>
+                </li>`,
+              )
+              .join("")}
+          </ul>
+        </div>`
+      : `<p class="squad-profile-pos-empty">No secondary positions assigned.</p>`;
+
+    return `<section class="squad-profile-positions squad-profile-positions--compact" aria-label="Playing positions">
+      <h3 class="squad-profile-section-title">Playing Positions</h3>
+      <div class="squad-pos-board">
+        <div class="squad-pos-board__info">
+          <div class="squad-pos-assign">
+            <p class="squad-pos-assign__label squad-pos-assign__label--primary">Primary</p>
+            <div class="squad-pos-assign__item">
+              ${renderPlayerPositionBadge(primaryTag, "primary")}
+              <span class="squad-pos-assign__name">${escapeHtml(lineupTagDisplayName(primaryTag))}</span>
+            </div>
+          </div>
+          ${secondaryHtml}
+        </div>
+        ${renderPlayerPositionPitch(allTags, primaryTag)}
+        ${renderPlayerPositionCountBars(p, { compact: true })}
+      </div>
+    </section>`;
+  }
+
   const othersHtml = otherTags.length
     ? `<div class="squad-pos-fotmob__group">
-        <p class="squad-pos-fotmob__role">Others</p>
+        <p class="squad-pos-fotmob__role">Other Positions</p>
         <ul class="squad-pos-fotmob__list">
           ${otherTags.map((tag) => `<li>${escapeHtml(lineupTagDisplayName(tag))}</li>`).join("")}
         </ul>
       </div>`
     : `<div class="squad-pos-fotmob__group">
-        <p class="squad-pos-fotmob__role">Others</p>
-        <p class="squad-profile-pos-empty">No other recorded positions.</p>
+        <p class="squad-pos-fotmob__role">Other Positions</p>
+        <p class="squad-profile-pos-empty">No other assigned positions.</p>
       </div>`;
 
-  return `<div class="squad-profile-positions${compact ? " squad-profile-positions--compact" : ""}">
+  return `<div class="squad-profile-positions">
     <div class="squad-pos-fotmob" aria-label="Primary and other positions">
       <div class="squad-pos-fotmob__copy">
         <p class="squad-profile-pos-trail__label">Position</p>
@@ -6493,7 +6645,7 @@ function playerRoleDisplay(p) {
   return String(p?.role ?? POS_LABEL[p?.pos] ?? p?.pos ?? tag ?? "").trim();
 }
 
-function renderPlayerProfileHero(p, team, { leagueId = "", compact = false } = {}) {
+function renderPlayerProfileHero(p, team, { leagueId = "", compact = false, showKit = true } = {}) {
   const displayName = stripCaptainSuffix(p?.name);
   const cap = isCaptainPlayer(p) ? `<span class="squad-cap" title="Captain">C</span>` : "";
   const lid = leagueId || team?.leagueId || "";
@@ -6502,12 +6654,34 @@ function renderPlayerProfileHero(p, team, { leagueId = "", compact = false } = {
   const showClub = isWorldCupLeague(lid) && leagueFeatureOn(lid, "playerClub");
   const role = playerRoleDisplay(p);
   const nat = String(p?.nationality ?? "").trim();
-  const crest = teamCrestHtml(team, { className: "squad-profile-hero__crest", size: compact ? 32 : 40 });
-  const nameTag = compact ? "div" : "h2";
-  return `<div class="squad-profile-hero${compact ? " squad-profile-hero--compact" : ""}">
+  const crest = teamCrestHtml(team, { className: "squad-profile-hero__crest", size: compact ? 44 : 40 });
+  const jersey = formatPlayerJerseyNumber(p?.number);
+  const jerseyLabel = jersey === "—" ? "Jersey number unavailable" : `Jersey number ${jersey}`;
+  if (compact) {
+    const clubBits = [
+      escapeHtml(team?.name ?? "—"),
+      showClub && p?.club ? escapeHtml(p.club) : "",
+    ].filter(Boolean);
+    return `<div class="squad-profile-hero squad-profile-hero--compact">
+      ${crest}
+      <div class="squad-profile-copy min-w-0">
+        <div class="squad-profile-name-row">
+          <h2 class="squad-profile-name mb-0">${escapeHtml(displayName)}${cap}${arrivalBadge}</h2>
+        </div>
+        <div class="squad-profile-meta">
+          <span class="squad-profile-club">${clubBits.join(" · ")}</span>
+          ${nat ? `<span class="squad-profile-nat">${squadFlagHtml(p)}<span>${escapeHtml(nat)}</span></span>` : ""}
+          ${playerSocialHtml(p)}
+        </div>
+      </div>
+      ${showKit ? `<span class="squad-profile-kit" aria-label="${escapeHtml(jerseyLabel)}">${playerJerseyHtml(p, team, { side: "home", size: 58, decorative: true })}</span>` : ""}
+    </div>`;
+  }
+  const nameTag = "h2";
+  return `<div class="squad-profile-hero">
     <div class="squad-profile-hero__identity">
       ${crest}
-      <span class="squad-profile-num" aria-hidden="true">${escapeHtml(formatPlayerJerseyNumber(p?.number))}</span>
+      <span class="squad-profile-kit" aria-label="${escapeHtml(jerseyLabel)}">${playerJerseyHtml(p, team, { side: "home", size: 48, decorative: true })}</span>
     </div>
     <div class="squad-profile-copy min-w-0">
       <div class="squad-profile-name-row">
@@ -6833,7 +7007,12 @@ function openPlayerModal(p, startsMap = new Map(), leagueId) {
     onPrimary: () => openPlayerFullProfile(p, startsMap, lid),
     bodyHtml: `
       <div class="squad-profile squad-profile--preview">
-        ${renderPlayerProfileHero(p, team, { leagueId: lid, compact: true })}
+        <div class="squad-profile-preview-head">
+          ${renderPlayerProfileHero(p, team, { leagueId: lid, compact: true, showKit: false })}
+          <div class="squad-profile-preview-kit">
+            <span class="squad-profile-kit" aria-label="${escapeHtml(formatPlayerJerseyNumber(p?.number) === "—" ? "Jersey number unavailable" : `Jersey number ${formatPlayerJerseyNumber(p?.number)}`)}">${playerJerseyHtml(p, team, { side: "home", size: 112, decorative: true })}</span>
+          </div>
+        </div>
         ${renderPlayerPositionLog(p, lid, { compact: true })}
         ${[ageRow, clubRow].some(Boolean) ? `<div class="squad-profile-grid">${ageRow}${clubRow}</div>` : ""}
         ${renderPlayerCareerHistory(p, team, { compact: true })}
@@ -6863,6 +7042,7 @@ function bindSquadRowClicks(root, startsMap, leagueId) {
 
 const ROSTER_VIEW_STORAGE = "fc_roster_view";
 let rosterViewMode = "list";
+let squadDepthKitSide = "home";
 
 function initRosterViewMode() {
   const saved = localStorage.getItem(ROSTER_VIEW_STORAGE);
@@ -6891,10 +7071,16 @@ function setRosterViewMode(mode) {
   renderRoster();
 }
 
-function renderSquadDepthPosNode(tag, players, isGk = false) {
+function renderSquadDepthPosNode(tag, players, isGk = false, team = null) {
   const label = escapeHtml(String(tag ?? "—").toUpperCase());
-  const hasCap = players.some((p) => isCaptainPlayer(p));
-  const capClass = hasCap ? " captain" : "";
+  const kitsHtml = players.length
+    ? `<div class="depth-pos-kits">${players
+        .map((p) => {
+          const name = stripCaptainSuffix(p.name);
+          return `<button type="button" class="depth-pos-kit" data-player="${escapeHtml(p.id)}" aria-label="${escapeHtml(name)}">${playerJerseyHtml(p, team, { side: squadDepthKitSide, size: 28, decorative: true, detail: "simple" })}</button>`;
+        })
+        .join("")}</div>`
+    : `<div class="player-circle pitch-token depth-pos-badge${isGk ? " is-gk" : ""}">${label}</div>`;
   const namesHtml = players.length
     ? players
         .map((p) => {
@@ -6906,7 +7092,8 @@ function renderSquadDepthPosNode(tag, players, isGk = false) {
     : `<span class="depth-empty muted">—</span>`;
   return `
     <div class="depth-pos-node${isGk ? " is-gk" : ""}">
-      <div class="player-circle pitch-token depth-pos-badge${capClass}">${label}</div>
+      <span class="depth-pos-tag">${label}</span>
+      ${kitsHtml}
       <div class="depth-pos-names">${namesHtml}</div>
     </div>
   `;
@@ -6931,7 +7118,7 @@ function renderSquadDepthPitch(team, depth, leagueId) {
 
   const gkHtml =
     gks.length > 0
-      ? `<div class="depth-slot depth-slot--gk" style="left:50%;top:86%">${renderSquadDepthPosNode("GK", gks, true)}</div>`
+      ? `<div class="depth-slot depth-slot--gk" style="left:50%;top:86%">${renderSquadDepthPosNode("GK", gks, true, team)}</div>`
       : "";
 
   const outfieldHtml = outfieldRows
@@ -6942,7 +7129,7 @@ function renderSquadDepthPitch(team, depth, leagueId) {
           const left = ((c + 1) / (row.length + 1)) * 100;
           return `
             <div class="depth-slot" style="left:${left.toFixed(1)}%;top:${top.toFixed(1)}%">
-              ${renderSquadDepthPosNode(slot.tag, slot.players)}
+              ${renderSquadDepthPosNode(slot.tag, slot.players, false, team)}
             </div>
           `;
         })
@@ -6961,7 +7148,13 @@ function renderSquadDepthPitch(team, depth, leagueId) {
     <section class="lineup-block pitch-side squad-depth-side">
       <div class="lineup-team-header pitch-side-head">
         <h3 class="lineup-team-name pitch-team">${escapeHtml(team.name)}</h3>
-        <span class="lineup-formation-badge">${escapeHtml(formation)}</span>
+        <div class="squad-depth-head-tools">
+          <div class="squad-depth-kit-toggle" role="group" aria-label="Kit">
+            <button type="button" data-depth-kit="home" class="${squadDepthKitSide === "home" ? "is-active" : ""}">Home</button>
+            <button type="button" data-depth-kit="away" class="${squadDepthKitSide === "away" ? "is-active" : ""}">Away</button>
+          </div>
+          <span class="lineup-formation-badge">${escapeHtml(formation)}</span>
+        </div>
       </div>
       <div class="pitch squad-depth-pitch">
         ${pitchMarkingsSvg()}
@@ -7002,6 +7195,14 @@ function renderSquadDepthView(state, team, startsMap) {
   }
 
   wrap.innerHTML = `<div class="squad-depth-body">${pitchHtml}</div>`;
+  wrap.querySelectorAll("[data-depth-kit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-depth-kit") === "away" ? "away" : "home";
+      if (next === squadDepthKitSide) return;
+      squadDepthKitSide = next;
+      renderSquadDepthView(state, team, startsMap);
+    });
+  });
   bindSquadRowClicks(wrap, startsMap, state.leagueId);
 }
 
@@ -7134,7 +7335,7 @@ function renderSquadCard(p, startsMap, leagueId, colKeys, dutyIds, arrivalsMap) 
   return `
     <button type="button" class="squad-card squad-card--${escapeHtml(posKey || "unk")}" data-player="${escapeHtml(p.id)}" aria-label="View ${escapeHtml(displayName)}${ariaExtra ? ` (${escapeHtml(ariaExtra)})` : ""}">
       <span class="squad-card__rail" aria-hidden="true"></span>
-      ${showNum ? `<span class="squad-card__num">${escapeHtml(formatPlayerJerseyNumber(p.number))}</span>` : ""}
+      ${showNum ? `<span class="squad-card__kit">${playerJerseyHtml(p, teamById.get(p.teamId), { side: "home", size: 36, decorative: true })}</span>` : ""}
       <span class="squad-card__body">
         <span class="squad-card__name-row">
           ${playerInitialsAvatarHtml(displayName, `player-avatar squad-card__avatar${posKey ? ` squad-row__avatar--${posKey}` : ""}`)}
@@ -7215,6 +7416,7 @@ function updateRosterTeamHead(state, league, team, countLabel) {
       </div>
       <span class="squad-count-badge">${escapeHtml(countLabel)}</span>
     </div>
+    ${team && typeof TeamKits !== "undefined" && typeof TeamKits.renderKitPair === "function" ? TeamKits.renderKitPair(team, { size: 64, crest: team.logo || "" }) : ""}
     ${renderNationalDutyBlock(team, state.leagueId)}
   `;
 }
@@ -8312,6 +8514,13 @@ function setFeaturedTeam(teamId) {
 
   $("#featuredTeam").textContent = team.name;
   $("#featuredMeta").textContent = `${league?.name ?? team.leagueId} • ${team.city} • ${squadSize} players`;
+  const featuredKits = $("#featuredKits");
+  if (featuredKits) {
+    featuredKits.innerHTML =
+      typeof TeamKits !== "undefined" && typeof TeamKits.renderKitPair === "function"
+        ? TeamKits.renderKitPair(team, { size: 68, crest: team.logo || "" })
+        : "";
+  }
 
   const coachRow = $("#featuredCoachRow");
   const coachName = String(team.coach ?? "").trim();
@@ -9640,8 +9849,8 @@ function ensureShareModules() {
     return Promise.resolve();
   }
   if (!shareModulesReady) {
-    shareModulesReady = loadScriptOnce("./share-image.js?v=public-perf-2").then(() =>
-      loadScriptOnce("./share-report.js?v=public-perf-2"),
+    shareModulesReady = loadScriptOnce("./share-image.js?v=kits-11").then(() =>
+      loadScriptOnce("./share-report.js?v=kits-11"),
     );
   }
   return shareModulesReady;
@@ -9776,6 +9985,7 @@ async function handleShareSquad() {
           season,
           depth: team.squadDepth,
           players,
+          kitSide: squadDepthKitSide,
         })
       : await ShareImage.renderSquadSharePages({
           team,
@@ -9788,6 +9998,7 @@ async function handleShareSquad() {
           showPos: leagueFeatureOn(state.leagueId, "playerPosition"),
           showNat: leagueFeatureOn(state.leagueId, "playerNationality"),
           showClub: isWorldCupLeague(state.leagueId) && leagueFeatureOn(state.leagueId, "playerClub"),
+          kitSide: "home",
         });
     await ShareImage.presentSharePages(pages, {
       title: `${team.name} · ${shareDepth ? "Squad depth" : "Squad list"}`,

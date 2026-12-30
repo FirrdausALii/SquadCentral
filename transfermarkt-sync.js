@@ -1028,11 +1028,29 @@
     return [Number(m[1]), Number(m[2])];
   }
 
+  /**
+   * Date-only provisional label (no invented kickoff clock).
+   * Uses Asia/Kuala_Lumpur via SofaScoreSync when available so labels are
+   * browser-timezone independent.
+   */
   function formatMatchdayTimeLabel(dateIso) {
     if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return "";
-    const d = new Date(`${dateIso}T12:00:00`);
+    if (typeof global.SofaScoreSync !== "undefined" && SofaScoreSync.formatDateOnlyMyt) {
+      return SofaScoreSync.formatDateOnlyMyt(dateIso).timeLabel || "";
+    }
+    // Fallback: noon UTC+8 (MYT) so en-GB formatting is not browser-local.
+    const d = new Date(`${dateIso}T04:00:00.000Z`);
     if (Number.isNaN(d.getTime())) return "";
-    return d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+    try {
+      return new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kuala_Lumpur",
+        weekday: "long",
+        day: "numeric",
+        month: "long",
+      }).format(d);
+    } catch {
+      return d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
+    }
   }
 
   function parseMatchdayDateIso(container) {

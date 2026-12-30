@@ -1,0 +1,446 @@
+/* Shared team jersey renderer */
+.team-jersey {
+  display: block;
+  flex: 0 0 auto;
+  overflow: visible;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.28));
+}
+
+.squad-card__kit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  width: 36px;
+  height: 40px;
+}
+
+.squad-card__kit .team-jersey {
+  width: 36px;
+  height: 40px;
+}
+
+.squad-profile-kit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 54px;
+  height: 59px;
+}
+
+.squad-profile-kit .team-jersey {
+  width: 54px;
+  height: 59px;
+}
+
+.squad-profile--preview .squad-profile-kit {
+  width: 112px;
+  height: 123px;
+}
+
+.squad-profile--preview .squad-profile-kit .team-jersey {
+  width: 112px;
+  height: 123px;
+}
+
+.depth-pos-kits {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  min-height: 36px;
+}
+
+.depth-pos-kit {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.depth-pos-kit .team-jersey {
+  width: 28px;
+  height: 31px;
+}
+
+.depth-pos-tag {
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.82);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.squad-depth-kit-toggle {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 0.5px solid var(--border-default, #1c2c44);
+  background: var(--bg-surface-1, #0c1424);
+}
+
+.squad-depth-kit-toggle button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted, #9eb2c9);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.squad-depth-kit-toggle button.is-active {
+  background: var(--accent, #3b8fff);
+  color: #fff;
+}
+
+.squad-depth-head-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.squad-depth-pitch .depth-slot {
+  max-width: 84px;
+}
+
+.squad-depth-pitch .depth-slot--gk {
+  max-width: 108px;
+}
+
+.lineup-team-header.pitch-side-head {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bulk-pos-slot__kit {
+  display: flex;
+  justify-content: center;
+}
+
+.bulk-pos-slot__kit .team-jersey {
+  width: 30px;
+  height: 33px;
+}
+
+.team-kit-config {
+  margin-top: 16px;
+  padding: 16px;
+  border: 0.5px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  background: rgba(8, 14, 26, 0.28);
+}
+
+.team-kit-config__head {
+  margin-bottom: 14px;
+}
+
+.team-kit-config__head h4 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+
+.team-kit-config__layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 20px;
+  align-items: start;
+}
+
+.team-kit-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.team-kit-sides,
+.team-kit-views {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.team-kit-sides button,
+.team-kit-views button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.team-kit-sides button.is-active,
+.team-kit-views button.is-active {
+  background: #3b8fff;
+  color: #fff;
+}
+
+.team-kit-colors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.team-kit-advanced {
+  border: 0.5px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+  padding: 0 12px 12px;
+}
+
+.team-kit-advanced summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 12px 0;
+  color: #d5e2f2;
+}
+
+.team-kit-advanced__body {
+  display: grid;
+  gap: 12px;
+}
+
+.team-kit-advanced__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #c5d4e8;
+}
+
+.team-kit-pair {
+  display: flex;
+  justify-content: center;
+  gap: 28px;
+  margin-top: 4px;
+}
+
+.team-kit-pair__item {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.team-kit-pair .team-jersey {
+  width: 80px;
+  height: 88px;
+}
+
+.team-kit-pair figcaption {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #c5d0dc;
+}
+
+.squad-team-head .team-kit-pair {
+  margin: 12px 0 4px;
+}
+
+.spotlight-card .team-kit-pair {
+  margin: 0 var(--sp-5, 16px) 12px;
+  padding: 10px 8px 8px;
+  border-radius: 12px;
+  background: rgba(8, 14, 26, 0.28);
+}
+
+.team-kit-color {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 8px;
+  align-items: end;
+}
+
+.team-kit-color[hidden] {
+  display: none;
+}
+
+.team-kit-preview {
+  position: sticky;
+  top: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 12px 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.team-kit-preview__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.team-kit-preview .team-jersey {
+  width: 176px;
+  height: 194px;
+}
+
+.team-kit-preview__label {
+  margin: 0;
+  font-size: 12px;
+  color: #9eb2c9;
+}
+
+.team-kit-crest-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #c5d4e8;
+}
+
+.team-kit-stripe {
+  display: grid;
+  gap: 6px;
+}
+
+.team-kit-stripe[hidden] {
+  display: none;
+}
+
+.team-kit-stripe input[type="range"] {
+  width: 100%;
+}
+
+.team-jersey image,
+.team-jersey--photo {
+  pointer-events: none;
+}
+
+.team-jersey--photo {
+  object-fit: contain;
+  background: transparent;
+}
+
+.team-kits-card {
+  margin-top: 12px;
+  padding: 14px 16px 12px;
+  border-radius: 16px;
+  background: rgba(18, 24, 34, 0.92);
+  border: 0.5px solid rgba(255, 255, 255, 0.06);
+}
+
+.team-kits-card__title {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #f3f6fb;
+}
+
+.team-kit-upload {
+  display: grid;
+  gap: 8px;
+}
+
+.team-kit-upload__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.team-kit-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #9eb2c9;
+}
+
+.team-kit-warning {
+  margin: 0;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(180, 83, 9, 0.18);
+  color: #fcd34d;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.team-kit-warning[hidden] {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  .team-kit-config__layout {
+    grid-template-columns: 1fr;
+  }
+
+  .team-kit-preview {
+    order: -1;
+    position: sticky;
+    top: 8px;
+    z-index: 3;
+  }
+
+  .team-kit-preview .team-jersey {
+    width: 148px;
+    height: 163px;
+  }
+}
+
+@media (max-width: 720px) {
+  .team-kit-colors {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 767.98px) {
+  .squad-profile--preview .squad-profile-kit,
+  .squad-profile--preview .squad-profile-kit .team-jersey {
+    width: 104px;
+    height: 114px;
+  }
+}
+
+@media (max-width: 480px) {
+  .team-kit-pair {
+    gap: 12px;
+  }
+
+  .team-kit-pair .team-jersey {
+    width: 72px;
+    height: 79px;
+  }
+
+  .team-kits-card {
+    padding: 12px;
+  }
+
+  .depth-pos-kit .team-jersey {
+    width: 24px;
+    height: 26px;
+  }
+
+  .squad-card__kit,
+  .squad-card__kit .team-jersey {
+    width: 32px;
+    height: 35px;
+  }
+
+  .bulk-pos-slot__kit .team-jersey {
+    width: 24px;
+    height: 26px;
+  }
+}

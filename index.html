@@ -27,12 +27,13 @@
       crossorigin="anonymous"
     />
     <link rel="stylesheet" href="./squad-central-dark-stadium.css?v=sidebar-close-1" />
-    <link rel="stylesheet" href="./styles.css?v=player-profile-2" />
+    <link rel="stylesheet" href="./styles.css?v=profile-popup-4" />
     <link rel="stylesheet" href="./styles-home.css?v=public-perf-5" />
     <link rel="stylesheet" href="./lineups-pitch.css?v=mw-lineup-p2" />
-    <link rel="stylesheet" href="./styles-mobile.css?v=player-profile-2" />
+    <link rel="stylesheet" href="./styles-mobile.css?v=profile-popup-4" />
     <link rel="stylesheet" href="./styles-inner.css?v=inner-6" />
     <link rel="stylesheet" href="./dropdowns.css?v=mobi-1" />
+    <link rel="stylesheet" href="./jersey-kit.css?v=kits-24" />
     <style>
       /* Critical fallback if CSS files fail to load on GitHub Pages */
       body { margin: 0; background: #080e1a; color: #c5d4e8; font-family: system-ui, sans-serif; }
@@ -284,6 +285,8 @@
                           <div class="player-profile-meta" id="featuredMeta">—</div>
                         </div>
                       </div>
+
+                      <div id="featuredKits"></div>
 
                       <div class="spotlight-coach" id="featuredCoachRow" hidden>
                         <span class="spotlight-coach__avatar" id="featuredCoachAvatar" aria-hidden="true">—</span>
@@ -586,11 +589,12 @@
         document.write('<script src="./firebase-sync.js?v=split-1"><\/script>');
       }
     </script>
-    <script src="./data-store.js?v=public-perf-2" defer></script>
+    <script src="./jersey-kit.js?v=kits-24" defer></script>
+    <script src="./data-store.js?v=kits-2" defer></script>
     <script src="./nationality-flags.js?v=lineup-view-7" defer></script>
-    <script src="./squad-depth.js?v=pos-counts-2" defer></script>
+    <script src="./squad-depth.js?v=secondary-pos-1" defer></script>
     <script src="./national-duty.js?v=duty-sort-1" defer></script>
-    <script src="./app.js?v=player-profile-2" defer></script>
+    <script src="./app.js?v=profile-jersey-1" defer></script>
     <script src="./v2-runtime.js?v=player-profile-2" defer></script>
     <script>
       document.addEventListener("fc-data-missing", () => {

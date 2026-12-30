@@ -309,7 +309,7 @@ export function validatePosition(row, dataset, teamsById, playersById, matchesBy
   }
   if (position && !VALID_POSITIONS.has(position)) issues.push("invalid_position");
   if (status && !VALID_STATUSES.has(status)) issues.push("invalid_status");
-  if (source && source !== "lineup" && source !== "manual") issues.push("unusual_source");
+  if (source && source !== "lineup" && source !== "manual" && source !== "fetched") issues.push("unusual_source");
   return issues;
 }
 

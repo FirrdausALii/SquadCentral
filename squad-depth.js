@@ -551,6 +551,42 @@
 
   const PLAYER_POSITION_COUNT_TAGS = ["GK", "CB", "LB", "RB", "DM", "CM", "AM", "LM", "RM", "LW", "RW", "CF"];
 
+  function normalizeSecondaryPositionTag(tag) {
+    const next = normalizePlayedPositionTag(tag);
+    if (next === "RAM" || next === "LAM") return "AM";
+    return next;
+  }
+
+  function secondaryPositionCompatible(primaryRole, candidate) {
+    const primary = normalizeSecondaryPositionTag(primaryRole) || canonicalPosTag(primaryRole);
+    const tag = normalizeSecondaryPositionTag(candidate);
+    if (!tag || !PLAYER_POSITION_COUNT_TAGS.includes(tag)) return false;
+    if (primary && tag === primary) return false;
+    if (primary === "GK") return false;
+    if (tag === "GK" && primary && primary !== "GK") return false;
+    return true;
+  }
+
+  function normalizeSecondaryPositions(raw, primaryRole) {
+    const source = Array.isArray(raw)
+      ? raw
+      : String(raw ?? "")
+          .split(/[,/|]+/)
+          .map((item) => item.trim())
+          .filter(Boolean);
+    const next = [];
+    for (const item of source) {
+      const tag = normalizeSecondaryPositionTag(item);
+      if (!secondaryPositionCompatible(primaryRole, tag)) continue;
+      if (!next.includes(tag)) next.push(tag);
+    }
+    return next;
+  }
+
+  function playerSecondaryPositions(player) {
+    return normalizeSecondaryPositions(player?.secondaryRoles || player?.secondaryPositions || [], player?.role);
+  }
+
   function normalizePositionCounts(raw) {
     const next = {};
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return next;
@@ -856,13 +892,14 @@
     const total = playedTotalFromCounts(counts);
     if (total > 0) {
       const n = Number(counts[normalizePlayedPositionTag(want)] || 0);
-      if (n <= 0) return { score: 0, source: null };
-      return {
-        score: 1000 + n,
-        source: "counts",
-        countsSummary: formatCountsSummary(counts),
-        freq: n,
-      };
+      if (n > 0) {
+        return {
+          score: 1000 + n,
+          source: "counts",
+          countsSummary: formatCountsSummary(counts),
+          freq: n,
+        };
+      }
     }
     if (want === "GK") {
       return isGoalkeeperPlayer(player) ? { score: 100, source: "primary" } : { score: 0, source: null };
@@ -871,13 +908,12 @@
     const role = String(player.role ?? "").trim();
     if (role && canonicalPosTag(role) === want) return { score: 80, source: "primary" };
     if (role && tagsLooselyMatch(role, want)) return { score: 55, source: "primary" };
-    const secondary = player?.secondaryRoles || player?.secondaryPositions || [];
-    if (Array.isArray(secondary)) {
-      for (const item of secondary) {
-        if (canonicalPosTag(item) === want) return { score: 40, source: "secondary" };
-        if (tagsLooselyMatch(item, want)) return { score: 28, source: "secondary" };
-      }
+    const secondary = playerSecondaryPositions(player);
+    for (const item of secondary) {
+      if (canonicalPosTag(item) === want) return { score: 40, source: "secondary" };
+      if (tagsLooselyMatch(item, want)) return { score: 28, source: "secondary" };
     }
+    if (total > 0) return { score: 0, source: null };
     const fallback = scorePlayerForTag(tag, player);
     if (fallback > 0) return { score: Math.min(fallback, 24), source: "band" };
     return { score: 0, source: null };
@@ -905,37 +941,45 @@
     const list = Array.isArray(roster) ? roster.filter((p) => p?.id) : [];
     const applied = [];
 
-    const pickBest = (tag, excludeGk) => {
+    const pickBest = (tag, excludeGk, allowSecondary, allowBand) => {
       let best = null;
       for (const player of list) {
         if (used.has(player.id)) continue;
         if (excludeGk && isGoalkeeperPlayer(player)) continue;
         const scored = scorePlayerForSlotCurrent(tag, player);
         if (scored.score <= 0) continue;
+        if (!allowSecondary && scored.source === "secondary") continue;
+        if (!allowBand && scored.source === "band") continue;
         const row = { playerId: player.id, name: player.name, number: player.number, ...scored };
         if (!best || compareDepthCandidates(row, best) < 0) best = row;
       }
       return best;
     };
 
-    for (let i = 0; i < next.goalkeepers.length; i += 1) {
-      if (next.goalkeepers[i]) continue;
-      const best = pickBest("GK", false);
-      if (!best) continue;
-      next.goalkeepers[i] = best.playerId;
-      used.add(best.playerId);
-      applied.push({ kind: "gk", index: i, ...best });
-    }
-    next.slots.forEach((slot, index) => {
-      for (const pass of [0, 1]) {
-        if (slot.players[pass]) continue;
-        const best = pickBest(slot.tag, true);
+    const fillEmptySlots = (allowSecondary, allowBand) => {
+      for (let i = 0; i < next.goalkeepers.length; i += 1) {
+        if (next.goalkeepers[i]) continue;
+        const best = pickBest("GK", false, allowSecondary, allowBand);
         if (!best) continue;
-        slot.players[pass] = best.playerId;
+        next.goalkeepers[i] = best.playerId;
         used.add(best.playerId);
-        applied.push({ kind: "slot", index, pass, tag: slot.tag, ...best });
+        applied.push({ kind: "gk", index: i, ...best });
       }
-    });
+      next.slots.forEach((slot, index) => {
+        for (const pass of [0, 1]) {
+          if (slot.players[pass]) continue;
+          const best = pickBest(slot.tag, true, allowSecondary, allowBand);
+          if (!best) continue;
+          slot.players[pass] = best.playerId;
+          used.add(best.playerId);
+          applied.push({ kind: "slot", index, pass, tag: slot.tag, ...best });
+        }
+      });
+    };
+
+    fillEmptySlots(false, false);
+    fillEmptySlots(true, false);
+    fillEmptySlots(true, true);
 
     if (!opts.returnMeta) return next;
     const rosterMap = new Map(list.map((p) => [p.id, p]));
@@ -1087,6 +1131,9 @@
     primaryTagFromCounts,
     formatCountsSummary,
     PLAYER_POSITION_COUNT_TAGS,
+    normalizeSecondaryPositions,
+    playerSecondaryPositions,
+    secondaryPositionCompatible,
     normalizePositionCounts,
     playerHasPositionCounts,
     positionCountForTag,

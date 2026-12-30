@@ -1152,7 +1152,23 @@
     arc(0.5, 0.8, 1.12 * Math.PI, 1.88 * Math.PI);
   }
 
-  function teamKitColors(team, { isGk = false } = {}) {
+  function teamKitColors(team, { isGk = false, side = "home" } = {}) {
+    if (typeof TeamKits !== "undefined") {
+      const kit = TeamKits.resolveKit(team, side);
+      if (isGk) {
+        return {
+          ...kit,
+          primary: "#1a1a1a",
+          secondary: "#6b7280",
+          trim: "#d1d5db",
+          number: "#ffffff",
+          c1: "#1a1a1a",
+          c2: "#6b7280",
+          sleeve: "#111111",
+        };
+      }
+      return { ...kit, c1: kit.primary, c2: kit.secondary, sleeve: kit.secondary };
+    }
     if (isGk) return { c1: "#1a1a1a", c2: "#6b7280", sleeve: "#111111" };
     const colors = Array.isArray(team?.colors) ? team.colors.filter(Boolean) : [];
     const c1 = String(colors[0] ?? "#ffffff").trim() || "#ffffff";
@@ -1161,7 +1177,27 @@
   }
 
   /** Club-color kit: larger shirt, crest, lower-right number badge. */
-  function drawJerseyToken(ctx, cx, cy, player, { kit, crest, scale = 1 } = {}) {
+  function drawJerseyToken(ctx, cx, cy, player, { kit, crest, scale = 1, team = null } = {}) {
+    if (typeof TeamKits !== "undefined" && typeof TeamKits.drawJersey === "function") {
+      const size = 78 * scale;
+      const view = typeof TeamKits.publicView === "function" ? TeamKits.publicView(team) : "front";
+      const name = typeof TeamKits.playerKitName === "function" ? TeamKits.playerKitName(player?.name) : player?.name;
+      TeamKits.drawJersey(ctx, cx, cy - 8 * scale, kit, player?.number, size, { view, name, team });
+      if (crest && view === "front") {
+        try {
+          ctx.drawImage(crest, cx + size * 0.08, cy - size * 0.16, 12 * scale, 12 * scale);
+        } catch (_) {
+          /* ignore crest draw failures */
+        }
+      }
+      if (isCaptainPlayer(player)) {
+        ctx.beginPath();
+        ctx.arc(cx + size * 0.28, cy - size * 0.38, 9 * scale, 0, Math.PI * 2);
+        ctx.fillStyle = "#facc15";
+        ctx.fill();
+      }
+      return;
+    }
     const w = 96 * scale;
     const h = 104 * scale;
     const x = cx - w / 2;
@@ -1543,6 +1579,7 @@
             kit: isGk ? gkKit : outfieldKit,
             crest: focusLogo,
             scale,
+            team: focusTeam,
           });
           drawLineup11PlayerName(ctx, px, py + 52 * scale, p, { maxW: nameMax, scale });
         });

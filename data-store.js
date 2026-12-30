@@ -108,6 +108,45 @@
     return player;
   }
 
+  function normalizeSecondaryPositions(raw, primaryRole) {
+    const source = Array.isArray(raw)
+      ? raw
+      : String(raw ?? "")
+          .split(/[,/|]+/)
+          .map((item) => item.trim())
+          .filter(Boolean);
+    const primaryRaw = String(primaryRole ?? "").trim().toUpperCase();
+    const primary =
+      primaryRaw === "RAM" || primaryRaw === "LAM" ? "AM" : normalizePlayedPositionCountTag(primaryRole);
+    const next = [];
+    for (const item of source) {
+      const rawTag = String(item ?? "").trim().toUpperCase();
+      const tag = rawTag === "RAM" || rawTag === "LAM" ? "AM" : normalizePlayedPositionCountTag(item);
+      if (!tag) continue;
+      if (primary && tag === primary) continue;
+      if (primary === "GK") continue;
+      if (tag === "GK" && primary && primary !== "GK") continue;
+      if (!next.includes(tag)) next.push(tag);
+    }
+    return next;
+  }
+
+  function applyPlayerSecondaryPositions(player) {
+    if (!player || typeof player !== "object") return player;
+    const secondary = normalizeSecondaryPositions(
+      player.secondaryRoles ?? player.secondaryPositions,
+      player.role,
+    );
+    delete player.secondaryPositions;
+    if (secondary.length) player.secondaryRoles = secondary;
+    else delete player.secondaryRoles;
+    return player;
+  }
+
+  function applyPlayerPositionFields(player) {
+    return applyPlayerSecondaryPositions(applyPlayerPositionCounts(player));
+  }
+
   function stripMatchEraFields(raw) {
     const next = clone(raw || {});
     delete next.matches;
@@ -115,7 +154,10 @@
     delete next.miniStandings;
     delete next.topScorers;
     delete next._mergeMeta;
-    if (Array.isArray(next.players)) next.players = next.players.map((player) => applyPlayerPositionCounts({ ...player }));
+    if (Array.isArray(next.players)) next.players = next.players.map((player) => applyPlayerPositionFields({ ...player }));
+    if (Array.isArray(next.teams) && typeof TeamKits !== "undefined" && typeof TeamKits.normalizeTeamKits === "function") {
+      next.teams = next.teams.map((team) => TeamKits.normalizeTeamKits({ ...team }));
+    }
     if (next.leagueMeta) next.leagueMeta = slimLeagueMeta(next.leagueMeta);
     if (next.deleted && typeof next.deleted === "object") {
       next.deleted = {
@@ -1468,6 +1510,22 @@
       if (label) out.displayLastName = label;
       else delete out.displayLastName;
     }
+    if (
+      Object.prototype.hasOwnProperty.call(local, "secondaryRoles") ||
+      Object.prototype.hasOwnProperty.call(local, "secondaryPositions")
+    ) {
+      const secondary = normalizeSecondaryPositions(local.secondaryRoles ?? local.secondaryPositions, out.role);
+      if (secondary.length) out.secondaryRoles = secondary;
+      else delete out.secondaryRoles;
+      delete out.secondaryPositions;
+    } else {
+      applyPlayerSecondaryPositions(out);
+    }
+    if (Object.prototype.hasOwnProperty.call(local, "positionCounts")) {
+      const counts = normalizePositionCounts(local.positionCounts);
+      if (Object.keys(counts).length) out.positionCounts = counts;
+      else delete out.positionCounts;
+    }
     return out;
   }
 
@@ -1479,8 +1537,15 @@
       out[key] = preferNonPlaceholder(local[key], out[key]);
     }
     if (local.colors?.length) out.colors = clone(local.colors);
+    if (local.kits && typeof local.kits === "object") out.kits = clone(local.kits);
+    else if (Object.prototype.hasOwnProperty.call(local, "kits") && !local.kits) delete out.kits;
     if (local.group) out.group = local.group;
     if (local.squadDepth) out.squadDepth = clone(local.squadDepth);
+    if (Array.isArray(local.ssPosEventIds)) {
+      const ids = [...new Set(local.ssPosEventIds.map((id) => String(id || "").trim()).filter((id) => /^\d{4,}$/.test(id)))];
+      if (ids.length) out.ssPosEventIds = ids;
+      else delete out.ssPosEventIds;
+    }
     if (local.nationalDuty?.length) out.nationalDuty = clone(local.nationalDuty);
     else if (Array.isArray(local.nationalDuty)) out.nationalDuty = [];
     if (local.sortOrder != null) out.sortOrder = local.sortOrder;
@@ -2081,8 +2146,25 @@
   function upsertTeam(team) {
     const i = state.teams.findIndex((t) => t.id === team.id);
     const prev = i >= 0 ? clone(state.teams[i]) : null;
-    if (i >= 0) state.teams[i] = { ...state.teams[i], ...team };
-    else state.teams.push(team);
+    if (i >= 0) {
+      const merged = { ...state.teams[i], ...team };
+      if (Object.prototype.hasOwnProperty.call(team, "kits") && !team.kits) delete merged.kits;
+      if (Object.prototype.hasOwnProperty.call(team, "ssPosEventIds")) {
+        const ids = [
+          ...new Set(
+            (Array.isArray(team.ssPosEventIds) ? team.ssPosEventIds : [])
+              .map((id) => String(id || "").trim())
+              .filter((id) => /^\d{4,}$/.test(id)),
+          ),
+        ];
+        if (ids.length) merged.ssPosEventIds = ids;
+        else delete merged.ssPosEventIds;
+      }
+      state.teams[i] = merged;
+    } else {
+      if (!team.kits) delete team.kits;
+      state.teams.push(team);
+    }
     untombstone("teams", team.id);
     touchRevision();
     const result = save();
@@ -2140,7 +2222,7 @@
   }
 
   function upsertPlayer(player) {
-    const normalized = applyPlayerPositionCounts(normalizePlayerCaptainFields(player));
+    const normalized = applyPlayerPositionFields(normalizePlayerCaptainFields(player));
     const i = state.players.findIndex((p) => p.id === normalized.id);
     if (i >= 0) {
       const merged = { ...state.players[i], ...normalized };
@@ -2164,9 +2246,21 @@
         if (Object.keys(counts).length) merged.positionCounts = counts;
         else delete merged.positionCounts;
       }
+      if (
+        Object.prototype.hasOwnProperty.call(player, "secondaryRoles") ||
+        Object.prototype.hasOwnProperty.call(player, "secondaryPositions")
+      ) {
+        const secondary = normalizeSecondaryPositions(
+          player.secondaryRoles ?? player.secondaryPositions,
+          merged.role,
+        );
+        if (secondary.length) merged.secondaryRoles = secondary;
+        else delete merged.secondaryRoles;
+        delete merged.secondaryPositions;
+      }
       if (merged.captain) clearOtherCaptains(merged.teamId, merged.id);
       else if (merged.captain === false) delete merged.captain;
-      state.players[i] = applyPlayerPositionCounts(merged);
+      state.players[i] = applyPlayerPositionFields(merged);
     } else {
       const next = { ...normalized };
       if (!next.instagram) delete next.instagram;
@@ -2177,7 +2271,7 @@
       if (!Number.isFinite(n) || n <= 0) delete next.number;
       else next.number = Math.trunc(n);
       if (next.captain) clearOtherCaptains(next.teamId, next.id);
-      state.players.push(applyPlayerPositionCounts(next));
+      state.players.push(applyPlayerPositionFields(next));
     }
     untombstone("players", player.id);
     touchRevision();

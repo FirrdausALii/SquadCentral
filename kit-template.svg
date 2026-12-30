@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 220">
+<defs>
+<linearGradient id="shade" x1="0" x2="1"><stop offset="0" stop-color="#000" stop-opacity=".22"/><stop offset=".25" stop-color="#000" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".07"/><stop offset=".75" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".22"/></linearGradient>
+</defs>
+<!-- body -->
+<path id="body" fill="#b5122b" d="M74 14 Q100 24 126 14 L150 23 Q147 52 155 74 Q148 110 152 150 L155 204 Q100 214 45 204 L48 150 Q52 110 45 74 Q53 52 50 23 Z"/>
+<!-- sleeves -->
+<path id="sleeve-l" fill="#f4f4f4" d="M74 14 L50 23 Q34 30 27 46 L8 90 L40 104 L48 78 Q50 40 74 14 Z"/>
+<path id="sleeve-r" fill="#f4f4f4" d="M126 14 L150 23 Q166 30 173 46 L192 90 L160 104 L152 78 Q150 40 126 14 Z"/>
+<!-- cuffs -->
+<path fill="#8c0f22" d="M11 83 L43 97 L40 104 L8 90 Z M189 83 L157 97 L160 104 L192 90 Z"/>
+<!-- shoulder stripes -->
+<g fill="none" stroke="#b5122b" stroke-width="2">
+<path d="M71 17 L51 24.8 Q36 31.5 29.3 46.8 L12.5 84.5"/><path d="M71 21.5 L52.5 28.8 Q40 34.5 33.8 48.8 L17 86.3"/>
+<path d="M129 17 L149 24.8 Q164 31.5 170.7 46.8 L187.5 84.5"/><path d="M129 21.5 L147.5 28.8 Q160 34.5 166.2 48.8 L183 86.3"/>
+</g>
+<!-- hem -->
+<path fill="#8c0f22" d="M45 198 Q100 208 155 198 L155 204 Q100 214 45 204 Z"/>
+<!-- inside neck + crew collar -->
+<path fill="#000" fill-opacity=".45" d="M74 14 Q100 8 126 14 Q120 34 100 34 Q80 34 74 14 Z"/>
+<path fill="none" stroke="#8c0f22" stroke-width="5" stroke-linejoin="round" d="M74 14 Q80 34 100 34 Q120 34 126 14"/>
+<!-- shading -->
+<path fill="url(#shade)" d="M74 14 Q100 24 126 14 L150 23 Q147 52 155 74 Q148 110 152 150 L155 204 Q100 214 45 204 L48 150 Q52 110 45 74 Q53 52 50 23 Z"/>
+<g fill="none" stroke="#000" stroke-opacity=".18" stroke-width="1.5"><path d="M50 23 Q62 48 48 78"/><path d="M150 23 Q138 48 152 78"/></g>
+</svg>

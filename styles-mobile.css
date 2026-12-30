@@ -715,14 +715,44 @@ body.fc-app {
     padding: 8px 0;
   }
 
-  .fc-modal--profile {
-    width: 100%;
-    max-width: 100%;
-  }
-
   .squad-profile-hero {
     align-items: flex-start;
     gap: 10px;
+  }
+
+  .fc-modal--profile {
+    width: 100%;
+    max-width: 100%;
+    max-height: 88vh;
+    max-height: 88dvh;
+  }
+
+  .fc-modal--profile .modal-inner {
+    max-height: 88vh;
+    max-height: 88dvh;
+    padding: 0 14px calc(14px + var(--safe-bottom));
+  }
+
+  .fc-modal--profile .modal-head {
+    padding-top: 2px;
+  }
+
+  .squad-profile--preview .squad-profile-hero--compact {
+    align-items: start;
+  }
+
+  .squad-profile-preview-head {
+    grid-template-columns: minmax(0, 1fr) 148px;
+  }
+
+  .squad-profile-preview-kit {
+    width: 148px;
+  }
+
+  .squad-profile--preview .squad-profile-kit,
+  .squad-profile--preview .squad-profile-kit .team-jersey {
+    width: 104px;
+    height: 114px;
   }
 
   .player-full {
@@ -738,10 +768,23 @@ body.fc-app {
   }
 
   .squad-pos-map,
-  .player-full .squad-pos-map,
-  .squad-profile--preview .squad-pos-map {
+  .player-full .squad-pos-map {
     width: min(156px, 48vw);
     margin: 0 auto;
+  }
+
+  .squad-pos-board {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "info pitch"
+      "counts pitch";
+  }
+
+  .squad-profile--preview .squad-pos-map {
+    width: 148px;
+    max-width: 148px;
+    margin: 0;
+    justify-self: end;
   }
 
   .player-career__row {
@@ -750,6 +793,37 @@ body.fc-app {
 
   .fc-modal--compact .modal-actions #modalPrimary {
     min-height: 44px;
+  }
+}
+
+@media (max-width: 559.98px) {
+  .squad-pos-board {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "info"
+      "pitch"
+      "counts";
+  }
+
+  .squad-profile-preview-head {
+    grid-template-columns: 1fr;
+  }
+
+  .squad-profile-preview-kit {
+    width: 100%;
+  }
+
+  .squad-profile--preview .squad-pos-map {
+    width: min(168px, 52vw);
+    max-width: 168px;
+    margin: 0 auto;
+    justify-self: center;
+  }
+
+  .squad-profile--preview .squad-profile-kit,
+  .squad-profile--preview .squad-profile-kit .team-jersey {
+    width: 104px;
+    height: 114px;
   }
 }
 
